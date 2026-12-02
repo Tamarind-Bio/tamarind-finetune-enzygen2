@@ -10,6 +10,7 @@ Ported, not redesigned. Sources (tamarind-utils @ 902329d6fde8543587ff656785029a
 from __future__ import annotations
 
 import json
+import math
 import os
 from collections.abc import Iterator
 from typing import Any
@@ -100,6 +101,31 @@ def dataset_rows(data: dict[str, Any], split: str) -> list[str]:
     return [f"{key}:{pid}" for key, name, block in consumed_splits(data) if name == split for pid in block.get("protein_id", [])]
 
 
+def whole_number(name: str, value: Any) -> int:
+    """`value` as an int. A number with a fractional part (1.9, "2.5"), a non-finite one (nan, inf), a boolean or text that is not a number is
+    refused: `int(float(value))` truncated 1.9 to 1 and the run went on with fewer designs than asked. 2, 2.0, "2" and "2.0" all read as 2.
+
+    The built-in's `int(os.environ[...])` (run_enzygen2.py:72, :164) raised ValueError on any decimal text; whole numbers written with a
+    point, which a number field may send, are still read here."""
+    refusal = InputError(f"{name} must be a whole number, got {value!r}")
+    if isinstance(value, bool):
+        raise refusal
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        try:
+            return int(value)  # exact for any length of digits
+        except ValueError:
+            pass
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        raise refusal from None
+    if not math.isfinite(number) or number != int(number):
+        raise refusal
+    return int(number)
+
+
 def parse_motif(motif: str) -> list[int]:
     """The motif as PDB residue numbers. Comma-separated integers only (a range such as 14-18 is refused, as at submit)."""
     if not motif or not str(motif).strip():
@@ -115,15 +141,25 @@ def parse_motif(motif: str) -> list[int]:
 
 
 def check_structure(path: str | os.PathLike[str], chain: str) -> int:
-    """The chain must exist with at least one C-alpha residue and at most 1,024. Returns the residue count."""
+    """The chain must exist with at least one C-alpha residue and at most 1,024. Returns the residue count.
+
+    The count is the number of residues the design reads: the amino-acid C-alpha residues of the chain in the FIRST model
+    (`enzygen2_utils.extract_ca_from_structure`, which also builds the sequence and coordinates). The built-in's submit check counted every
+    model and every residue with a C-alpha atom (get_inputs.py:40136-40137), so it refused a 100-residue NMR ensemble of 20 models as 2,000
+    residues, and counted a calcium ion in the chain (also an atom named CA) as a residue."""
     from Bio.PDB import MMCIFParser, PDBParser
+
+    import enzygen2_utils
 
     parser = MMCIFParser(QUIET=True) if str(path).endswith(".cif") else PDBParser(QUIET=True)
     try:
         structure = parser.get_structure("check", str(path))
     except Exception as exc:
         raise InputError(f"Failed to parse the uploaded structure file: {exc}") from exc
-    count = sum(1 for model in structure for ch in model if ch.id == chain for res in ch if res.has_id("CA"))
+    try:
+        count = len(enzygen2_utils.extract_ca_from_structure(structure, chain)[0])
+    except KeyError:  # a file with no model at all
+        count = 0
     if count == 0:
         raise InputError(
             f"No amino acid residues with C-alpha atoms found in chain {chain} of the uploaded structure.\n"

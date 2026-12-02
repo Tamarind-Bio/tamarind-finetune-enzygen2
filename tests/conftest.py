@@ -50,15 +50,23 @@ def write_training_json(path: Path, train: int = 6, valid: int = 3, task: str = 
     return path
 
 
-def write_structure(path: Path, length: int = 24, chain: str = "A", first_residue: int = 1) -> Path:
-    """A CA-only PDB of one chain (residue numbers start at `first_residue`), enough for the structure parser."""
+def write_structure(path: Path, length: int = 24, chain: str = "A", first_residue: int = 1, models: int = 1, calcium: str = "") -> Path:
+    """A CA-only PDB of one chain (residue numbers start at `first_residue`), enough for the structure parser.
+
+    `models` > 1 repeats the chain in that many MODEL records (an NMR ensemble). `calcium` names a chain that gets one calcium ion, a HETATM
+    residue whose only atom is also called CA."""
     rng = random.Random(5)
     seq = "".join(rng.choice(AMINO) for _ in range(length))
-    lines = []
+    atoms = []
     for i, (aa, (x, y, z)) in enumerate(zip(seq, backbone(length, rng))):
-        lines.append(
+        atoms.append(
             f"ATOM  {i + 1:5d}  CA  {THREE[aa]} {chain}{first_residue + i:4d}    {x:8.3f}{y:8.3f}{z:8.3f}  1.00  0.00           C  "
         )
+    if calcium:
+        atoms.append(f"HETATM{length + 1:5d}  CA   CA {calcium}{first_residue + length:4d}      10.000  10.000  10.000  1.00  0.00          CA  ")
+    lines = []
+    for model in range(models):
+        lines += ([f"MODEL     {model + 1:4d}"] if models > 1 else []) + atoms + (["ENDMDL"] if models > 1 else [])
     path.write_text("\n".join(lines) + "\nEND\n")
     return path
 

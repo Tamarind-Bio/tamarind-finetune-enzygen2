@@ -103,10 +103,7 @@ class Enzygen2Predictor:
                 "Missing required field 'ncbiId'. Please provide an NCBI taxonomy id "
                 "(e.g. '83332' for M. tuberculosis, '562' for E. coli)."
             )
-        try:
-            num_designs = int(float(_setting(inputs, "numDesigns", DEFAULT_NUM_DESIGNS)))
-        except ValueError:
-            raise data_prep.InputError(f"numDesigns must be a whole number, got {_setting(inputs, 'numDesigns')!r}") from None
+        num_designs = data_prep.whole_number("numDesigns", _setting(inputs, "numDesigns", DEFAULT_NUM_DESIGNS))
         if num_designs < 1:
             raise data_prep.InputError(f"numDesigns must be at least 1, got {num_designs}")
         decoding = str(_setting(inputs, "decodingStrategy", DEFAULT_DECODING))

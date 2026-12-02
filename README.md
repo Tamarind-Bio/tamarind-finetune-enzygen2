@@ -78,10 +78,10 @@ its own built-in tool.
 | Input | Default | Meaning |
 |---|---|---|
 | `pdbFile` (`.pdb`) | required | Template structure. |
-| `chain` | `A` | Chain to design from; at most 1,024 residues. |
+| `chain` | `A` | Chain to design from; at most 1,024 amino-acid residues (the first model of the file is the one used). |
 | `motif` | required | PDB residue numbers on that chain to keep, comma-separated (`6,8,14,15`). No ranges. |
 | `ncbiId` | blank | NCBI taxonomy id to condition on. Blank uses the id the model was finetuned with (stored in the model's sidecar). |
-| `numDesigns` | 1 | Number of designs, decoded one after another. |
+| `numDesigns` | 1 | Number of designs, decoded one after another. A whole number: `2` and `2.0` are read as 2, `1.9` is refused. |
 | `decodingStrategy` | `top-p` | `greedy`, `top-k` or `top-p`. |
 | `toppProbability` | 0.4 | 0.01 to 1.0, top-p only. |
 
@@ -107,6 +107,11 @@ Only what the platform forces or tracking needs:
 - **Every taxonomy key is checked up front.** The built-in tool checked only the `proteinTask` key and let a malformed block under another key fail
   inside training; here a train or valid object that is not an object, or lacks `seq`, `coor`, `motif` or `protein_id`, is refused at the start naming its key.
   Files that train fine in both tools are accepted in both. A run whose newest best checkpoint could not be recorded now fails instead of registering an older one.
+- **The structure check counts the residues the design reads, and a whole-number setting must be whole.** The built-in tool's submit check counted
+  every model of the file and every residue with a C-alpha atom, so a 100-residue NMR ensemble of 20 models was refused as 2,000 residues and a
+  calcium ion in the chain counted as a residue; here the 1,024 limit applies to the amino-acid C-alpha residues of the chain in the first model,
+  the ones the design is made from. `numDesigns`, `epochs` and `maxUpdate` that are not whole numbers (`1.9`, `inf`) are refused with a message;
+  the built-in tool's `int()` stopped on any decimal text, and truncating `1.9` to 1 would have run fewer designs than asked.
 - **Timeout 24 h**, the SDK's maximum; the built-in tool had the platform's 16 h default. Resources for training are unchanged (L40S, 24Gi, 3 CPUs).
 - **`ncbiId` is optional when designing**: the built-in tool made you type the taxonomy id again and never checked it against the finetune; here a
   blank field uses the id stored with the model. The input is kept.

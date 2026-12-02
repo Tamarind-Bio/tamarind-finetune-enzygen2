@@ -80,6 +80,20 @@ def test_training_json_that_is_not_json(tmp_path):
         data_prep.load_training_data(path, TAXON)
 
 
+@pytest.mark.parametrize(
+    "value, expected",
+    [(2, 2), (2.0, 2), ("2", 2), ("2.0", 2), (" 7.0", 7), ("1e3", 1000), ("12345678901234567890", 12345678901234567890)],
+)
+def test_whole_numbers_are_read_whatever_way_they_are_written(value, expected):
+    assert data_prep.whole_number("numDesigns", value) == expected
+
+
+@pytest.mark.parametrize("value", [1.9, "1.9", "2.5", 0.5, "x", "", None, True, float("nan"), float("inf"), "inf", "-inf", "nan"])
+def test_a_number_that_is_not_whole_is_refused_not_truncated(value):
+    with pytest.raises(data_prep.InputError, match="numDesigns must be a whole number"):
+        data_prep.whole_number("numDesigns", value)
+
+
 @pytest.mark.parametrize("motif, expected", [("6,8,14", [6, 8, 14]), (" 6 , 8 ", [6, 8]), ("6,8,", [6, 8])])
 def test_motif_is_comma_separated_integers(motif, expected):
     assert data_prep.parse_motif(motif) == expected
@@ -99,6 +113,32 @@ def test_structure_checks(tmp_path):
     long = write_structure(tmp_path / "long.pdb", length=1025)
     with pytest.raises(data_prep.InputError, match="exceeds the maximum of 1024"):
         data_prep.check_structure(long, "A")
+
+
+@pytest.mark.parametrize(
+    "kwargs, chain, expected",
+    [
+        # an NMR ensemble of 3 models of 400 residues is a 400-residue template (the design reads the first model), not 1,200
+        ({"length": 400, "models": 3}, "A", 400),
+        ({"length": 1024, "models": 2}, "A", 1024),
+        # a calcium ion in the chain is a HETATM residue with an atom named CA, but not an amino acid the design reads
+        ({"length": 1024, "calcium": "A"}, "A", 1024),
+        ({"length": 24, "calcium": "A"}, "A", 24),
+        # a chain with only an ion has no residue the design can read
+        ({"length": 24, "calcium": "B"}, "B", "No amino acid residues with C-alpha atoms found in chain B"),
+        # the cut-off still applies to the first model
+        ({"length": 1025, "models": 2}, "A", "exceeds the maximum of 1024"),
+    ],
+)
+def test_structure_check_counts_the_residues_the_design_reads(tmp_path, kwargs, chain, expected):
+    path = write_structure(tmp_path / "a.pdb", **kwargs)
+    if isinstance(expected, str):
+        with pytest.raises(data_prep.InputError, match=expected):
+            data_prep.check_structure(path, chain)
+    else:
+        assert data_prep.check_structure(path, chain) == expected
+        # and that count is the length of the sequence the design is made from
+        assert len(enzygen2_utils.parse_structure_file(str(path), chain)[0]) == expected
 
 
 def test_pdb_numbers_map_to_positions_among_ca_residues(tmp_path):
@@ -167,6 +207,15 @@ def test_epochs_come_from_the_file_then_the_environment_then_the_default(monkeyp
         monkeypatch.setenv("epochs", env_value)
     assert train.settings()["epochs"] == expected
     assert set(train.settings()) == {"epochs", "learningRate", "maxUpdate", "dropout"}
+
+
+@pytest.mark.parametrize("name, value", [("epochs", "1.9"), ("epochs", 2.5), ("maxUpdate", "300000.5"), ("maxUpdate", "inf")])
+def test_a_fractional_whole_number_hyperparameter_is_refused_not_truncated(monkeypatch, tmp_path, name, value):
+    hp_file = tmp_path / "hp.json"
+    hp_file.write_text(json.dumps({name: value}))
+    monkeypatch.setenv("TAMARIND_HYPERPARAMETERS", str(hp_file))
+    with pytest.raises(data_prep.InputError, match=f"{name} must be a whole number"):
+        train.settings()
 
 
 # --------------------------------------------------------------------------------------------- reporter and tailer
@@ -348,6 +397,9 @@ def test_a_blank_taxonomy_id_falls_back_to_the_models_sidecar(tmp_path, monkeypa
     [
         ({"numDesigns": 0}, "numDesigns must be at least 1"),
         ({"numDesigns": "x"}, "numDesigns must be a whole number"),
+        ({"numDesigns": 1.9}, "numDesigns must be a whole number, got 1.9"),
+        ({"numDesigns": "2.5"}, "numDesigns must be a whole number, got '2.5'"),
+        ({"numDesigns": "inf"}, "numDesigns must be a whole number"),
         ({"toppProbability": 1.5}, "toppProbability must be between 0.01 and 1.0"),
         ({"toppProbability": "abc"}, "toppProbability must be a number"),
         ({"decodingStrategy": "beam"}, "decodingStrategy must be one of"),
