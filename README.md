@@ -14,7 +14,8 @@ You supply one JSON file of enzymes with a training and a validation split. The 
 (ESM-2 650M encoder plus a 3-layer EGNN structure decoder) and is finetuned on your proteins. You supply the validation split yourself;
 it is used after every epoch and to choose the checkpoint.
 
-**Input format** (`dataFile`): a JSON object keyed by NCBI taxonomy id. Every key's `train` and `valid` objects hold equal-length lists:
+**Input format** (`dataFile`): a JSON object keyed by NCBI taxonomy id. Every key's `train` and `valid` objects hold equal-length lists
+(a key may have only one of the two; upstream's loaders skip the missing one):
 
 ```
 {
@@ -32,7 +33,9 @@ it is used after every epoch and to choose the checkpoint.
 ```
 
 Every key in the file is used for training (the file may hold several taxonomy ids). `proteinTask` names the key to finetune for; it must
-be a key of upstream's taxonomy table (the NCBI id of a species in it, such as `562` for E. coli).
+be a key of upstream's taxonomy table (the NCBI id of a species in it, such as `562` for E. coli). The `proteinTask` key must have both
+splits and all five lists; any other key that has a `train` or `valid` object needs `seq`, `coor`, `motif` and `protein_id` in it (those are
+what the trainer reads), and the run is refused up front, naming the key, if one is missing.
 
 ## Settings
 
@@ -101,6 +104,9 @@ Only what the platform forces or tracking needs:
 - **Metric namespaces are `train/*` and `val/*`** (fairseq calls the validation set `valid`).
 - **The best checkpoint is recorded with `tm.checkpoint`**, by moving `checkpoint_best.pt` into the checkpoint directory. The trainer waits until
   the move is done before it can overwrite the file. The registered model is that same `checkpoint_best.pt` the built-in tool uploaded, plus a sidecar.
+- **Every taxonomy key is checked up front.** The built-in tool checked only the `proteinTask` key and let a malformed block under another key fail
+  inside training; here a train or valid object that is not an object, or lacks `seq`, `coor`, `motif` or `protein_id`, is refused at the start naming its key.
+  Files that train fine in both tools are accepted in both. A run whose newest best checkpoint could not be recorded now fails instead of registering an older one.
 - **Timeout 24 h**, the SDK's maximum; the built-in tool had the platform's 16 h default. Resources for training are unchanged (L40S, 24Gi, 3 CPUs).
 - **`ncbiId` is optional when designing**: the built-in tool made you type the taxonomy id again and never checked it against the finetune; here a
   blank field uses the id stored with the model. The input is kept.

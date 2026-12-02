@@ -201,6 +201,7 @@ class Reporter:
         self.best = tm_track.Best(OBJECTIVE_METRIC, mode="min")
         self.epoch = 0
         self.saved = False
+        self.failed: BaseException | None = None  # the first best checkpoint that could not be recorded; finish() fails the run on it
         self.logged_inner = 0
         self.last_valid: dict[str, float] = {}
 
@@ -210,9 +211,14 @@ class Reporter:
             self.on_stats(event)
         elif kind == "best":
             try:
-                self.on_best(event)
-            finally:
-                self.ack(int(event["seq"]))  # always release the trainer, whatever happened above
+                try:
+                    self.on_best(event)
+                finally:
+                    self.ack(int(event["seq"]))  # always release the trainer, whatever happened above
+            except Exception as exc:
+                if self.failed is None:
+                    self.failed = exc  # the tailer logs and swallows it; without this the run would still end "successfully"
+                raise
 
     def ack(self, seq: int) -> None:
         self.ack_file.write_text(str(seq))
@@ -254,6 +260,12 @@ class Reporter:
         self.saved = True
 
     def finish(self) -> None:
+        if self.failed is not None:
+            # An earlier best checkpoint may be recorded, so `saved` is true; but the trainer found a better one this run could not
+            # keep, and the platform would register the older, worse model under a stale objective.
+            raise RuntimeError(
+                f"a new best checkpoint could not be recorded ({self.failed!r}); the registered model would not be the best one found"
+            ) from self.failed
         if not self.saved:
             raise RuntimeError("training finished without writing a best checkpoint; no model to register")
         tm_track.log_final({OBJECTIVE_METRIC: self.best.value}, self.best.step)

@@ -11,9 +11,15 @@ from __future__ import annotations
 
 import json
 import os
+from collections.abc import Iterator
 from typing import Any
 
 REQUIRED_FIELDS = ("seq", "coor", "motif", "protein_id", "pdb")
+# What upstream's finetuning loaders read from EVERY key's train and valid objects (LeiLiLab/EnzyGen2 @ 76957c0f,
+# fairseq/data/indexed_dataset.py: IndexedRawTextDataset :147-149, ProteinMotifDataset :318-320, CoordinateDataset :233-235,
+# ProteinPDBDataset :411-413, NCBITaxonomyDataset :491-493). The `pdb` list is never read from the file (:399, :404, :406 are comments).
+CONSUMED_FIELDS = ("seq", "coor", "motif", "protein_id")
+SPLITS = ("train", "valid")
 MAX_RESIDUES = 1024
 
 
@@ -55,16 +61,43 @@ def load_training_data(path: str | os.PathLike[str], protein_task: str) -> dict[
                 f"The '{split}' split for protein task '{protein_task}' is missing required "
                 f"field(s): {', '.join(repr(k) for k in missing)}."
             )
+    # The trainer reads every key of the file, not only `proteinTask`, so a malformed block under any other key would stop it
+    # mid-run with a bare KeyError or TypeError. (The selected key was checked above, with the built-in's five fields.)
+    for key, split, block in consumed_splits(data):
+        missing = [k for k in CONSUMED_FIELDS if k not in block]
+        if missing:
+            raise InputError(
+                f"The '{split}' split of taxonomy entry '{key}' is missing required field(s): {', '.join(repr(k) for k in missing)}.\n"
+                "Training reads every entry in the file, so each entry's train and valid objects need seq, coor, motif and protein_id."
+            )
     return data
+
+
+def consumed_splits(data: dict[str, Any]) -> Iterator[tuple[str, str, dict[str, Any]]]:
+    """`(key, split, block)` for each train or valid object the trainer reads, over EVERY key in the file.
+
+    Upstream loops over all keys and takes a split only where `split in data[key]` (a key without it is skipped, not an error), so this
+    does the same, and refuses what makes that loop raise: a value `in` cannot test, or a split that is not an object."""
+    for key, entry in data.items():
+        for split in SPLITS:
+            try:
+                present = split in entry
+            except TypeError:
+                raise InputError(
+                    f"The taxonomy entry '{key}' must be an object holding 'train' and 'valid' objects, got {type(entry).__name__}."
+                ) from None
+            if not present:
+                continue
+            if not isinstance(entry, dict) or not isinstance(entry[split], dict):
+                raise InputError(
+                    f"The '{split}' split of taxonomy entry '{key}' must be an object with seq, coor, motif, protein_id and pdb fields."
+                )
+            yield key, split, entry[split]
 
 
 def dataset_rows(data: dict[str, Any], split: str) -> list[str]:
     """One row per training or validation protein, over EVERY key in the file (the trainer uses all of them): `<key>:<protein_id>`."""
-    rows: list[str] = []
-    for key, entry in data.items():
-        if isinstance(entry, dict) and isinstance(entry.get(split), dict):
-            rows.extend(f"{key}:{pid}" for pid in entry[split].get("protein_id", []))
-    return rows
+    return [f"{key}:{pid}" for key, name, block in consumed_splits(data) if name == split for pid in block.get("protein_id", [])]
 
 
 def parse_motif(motif: str) -> list[int]:

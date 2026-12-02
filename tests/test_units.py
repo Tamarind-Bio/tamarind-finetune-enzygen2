@@ -41,6 +41,15 @@ def test_dataset_rows_cover_every_key_in_the_file(tmp_path):
         (lambda d: d[TAXON].pop("train"), TAXON, "No 'train' split found"),
         (lambda d: d[TAXON].__setitem__("train", [1]), TAXON, "must be an object"),
         (lambda d: d[TAXON]["valid"].pop("motif"), TAXON, "missing required field.*'motif'"),
+        # the trainer reads EVERY key of the file, so a malformed block under a key that is not proteinTask also stops it mid-run
+        (lambda d: d.__setitem__("9606", {"train": {k: [] for k in ("seq", "coor", "protein_id")}}), TAXON,
+         "'train' split of taxonomy entry '9606' is missing required field.*'motif'"),
+        (lambda d: d.__setitem__("9606", {"valid": {k: [] for k in ("seq", "coor", "motif")}}), TAXON,
+         "'valid' split of taxonomy entry '9606' is missing required field.*'protein_id'"),
+        (lambda d: d.__setitem__("9606", {"valid": [1]}), TAXON, "'valid' split of taxonomy entry '9606' must be an object"),
+        (lambda d: d.__setitem__("9606", "train data"), TAXON, "'train' split of taxonomy entry '9606' must be an object"),
+        (lambda d: d.__setitem__("9606", 5), TAXON, "taxonomy entry '9606' must be an object.*got int"),
+        (lambda d: d.__setitem__("9606", None), TAXON, "taxonomy entry '9606' must be an object.*got NoneType"),
     ],
 )
 def test_training_json_refusals(tmp_path, mutate, task, message):
@@ -50,6 +59,18 @@ def test_training_json_refusals(tmp_path, mutate, task, message):
     path.write_text(json.dumps(data))
     with pytest.raises(data_prep.InputError, match=message):
         data_prep.load_training_data(path, task)
+
+
+def test_other_keys_the_trainer_skips_are_still_accepted(tmp_path):
+    """Upstream takes a key's train or valid object only where `split in data[key]` and never reads the `pdb` list, so a key with one
+    split, no `pdb`, no splits at all, or a value that holds neither split trains fine. Refusing them would refuse a valid run."""
+    path = write_training_json(tmp_path / "a.json")
+    data = json.loads(path.read_text())
+    data["9606"] = {"train": {k: v for k, v in data[TAXON]["train"].items() if k != "pdb"}}
+    data.update({"empty": {}, "note": "hello", "list": []})
+    path.write_text(json.dumps(data))
+    loaded = data_prep.load_training_data(path, TAXON)
+    assert len(data_prep.dataset_rows(loaded, "train")) == 12 and len(data_prep.dataset_rows(loaded, "valid")) == 3
 
 
 def test_training_json_that_is_not_json(tmp_path):
@@ -225,6 +246,29 @@ def test_the_trainer_is_released_even_when_recording_fails(run_dir, tmp_path):
     with pytest.raises(Exception):  # noqa: B017 - the source file does not exist: the move fails
         reporter.handle({"kind": "best", "seq": 4, "epoch": 1, "updates": 10, "val_loss": 1.0, "path": str(tmp_path / "missing.pt")})
     assert Path(str(events) + ".ack").read_text() == "4"
+
+
+def test_a_best_checkpoint_that_cannot_be_recorded_fails_the_run_even_after_a_good_one(run_dir, tmp_path):
+    """The tailer logs and swallows a handler error, and `saved` is already true from the earlier epoch: without a record of the
+    failure finish() passes and the platform registers the older, worse model under its stale objective."""
+    events = tmp_path / "e.jsonl"
+    save_dir = tmp_path / "save"
+    save_dir.mkdir()
+    (save_dir / "checkpoint_best.pt").write_bytes(b"epoch1")
+    lines = [
+        {"kind": "print", "tag": "valid", "step": 100, "stats": {"loss": 0.9}},
+        {"kind": "best", "seq": 1, "epoch": 1, "updates": 100, "val_loss": 0.9, "path": str(save_dir / "checkpoint_best.pt")},
+        {"kind": "print", "tag": "valid", "step": 200, "stats": {"loss": 0.7}},
+        {"kind": "best", "seq": 2, "epoch": 2, "updates": 200, "val_loss": 0.7, "path": str(save_dir / "gone.pt")},  # the move fails
+    ]
+    events.write_text("".join(json.dumps(line) + "\n" for line in lines))
+    reporter = train.Reporter(events_file=events, sidecar={})
+    tailer = train.EventTailer(events, reporter.handle)
+    assert tailer.poll() == 4
+    assert isinstance(tailer.error, Exception) and reporter.saved  # swallowed, and the first checkpoint is recorded
+    assert Path(str(events) + ".ack").read_text() == "2"  # the trainer was released all the same
+    with pytest.raises(RuntimeError, match="new best checkpoint could not be recorded"):
+        reporter.finish()
 
 
 def test_finish_refuses_a_run_that_never_wrote_a_checkpoint(run_dir):
