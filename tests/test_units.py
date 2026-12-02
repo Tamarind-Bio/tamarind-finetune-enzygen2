@@ -1,0 +1,334 @@
+"""Unit tests: input checks, the command lines, the hook-event reporter and tailer (with the real SDK writing to a temp run dir)."""
+
+from __future__ import annotations
+
+import json
+import threading
+import time
+from pathlib import Path
+
+import pytest
+from conftest import TAXON, write_structure, write_training_json
+
+import data_prep
+import enzygen2_utils
+import predictor
+import tm_track
+import train
+
+# --------------------------------------------------------------------------------------------- training data checks
+
+
+def test_training_json_is_accepted(training_json):
+    data = data_prep.load_training_data(training_json, TAXON)
+    assert data_prep.dataset_rows(data, "train")[:2] == [f"{TAXON}:tr_0", f"{TAXON}:tr_1"]
+    assert len(data_prep.dataset_rows(data, "valid")) == 3
+
+
+def test_dataset_rows_cover_every_key_in_the_file(tmp_path):
+    path = write_training_json(tmp_path / "a.json")
+    data = json.loads(path.read_text())
+    data["9606"] = data[TAXON]  # the trainer uses ALL keys of the file, not just proteinTask
+    assert len(data_prep.dataset_rows(data, "train")) == 12
+
+
+@pytest.mark.parametrize(
+    "mutate, task, message",
+    [
+        (lambda d: d, "", "Missing required field 'proteinTask'"),
+        (lambda d: d, "999", "Protein task '999' not found in JSON file"),
+        (lambda d: d[TAXON].pop("valid"), TAXON, "No 'valid' split found"),
+        (lambda d: d[TAXON].pop("train"), TAXON, "No 'train' split found"),
+        (lambda d: d[TAXON].__setitem__("train", [1]), TAXON, "must be an object"),
+        (lambda d: d[TAXON]["valid"].pop("motif"), TAXON, "missing required field.*'motif'"),
+    ],
+)
+def test_training_json_refusals(tmp_path, mutate, task, message):
+    path = write_training_json(tmp_path / "a.json")
+    data = json.loads(path.read_text())
+    mutate(data)
+    path.write_text(json.dumps(data))
+    with pytest.raises(data_prep.InputError, match=message):
+        data_prep.load_training_data(path, task)
+
+
+def test_training_json_that_is_not_json(tmp_path):
+    path = tmp_path / "a.json"
+    path.write_text("{not json")
+    with pytest.raises(data_prep.InputError, match="Invalid or missing JSON file"):
+        data_prep.load_training_data(path, TAXON)
+
+
+@pytest.mark.parametrize("motif, expected", [("6,8,14", [6, 8, 14]), (" 6 , 8 ", [6, 8]), ("6,8,", [6, 8])])
+def test_motif_is_comma_separated_integers(motif, expected):
+    assert data_prep.parse_motif(motif) == expected
+
+
+@pytest.mark.parametrize("motif", ["", "  ", "6,x", "14-18", "1.5"])
+def test_bad_motifs(motif):
+    with pytest.raises(data_prep.InputError):
+        data_prep.parse_motif(motif)
+
+
+def test_structure_checks(tmp_path):
+    ok = write_structure(tmp_path / "a.pdb", length=24)
+    assert data_prep.check_structure(ok, "A") == 24
+    with pytest.raises(data_prep.InputError, match="chain B"):
+        data_prep.check_structure(ok, "B")
+    long = write_structure(tmp_path / "long.pdb", length=1025)
+    with pytest.raises(data_prep.InputError, match="exceeds the maximum of 1024"):
+        data_prep.check_structure(long, "A")
+
+
+def test_pdb_numbers_map_to_positions_among_ca_residues(tmp_path):
+    structure = write_structure(tmp_path / "a.pdb", length=10, first_residue=100)  # residues 100..109
+    assert enzygen2_utils.pdb_residues_to_sequential(str(structure), "A", [100, 104, 109]) == [0, 4, 9]
+    with pytest.raises(ValueError, match="Residue 5 not found in chain A"):
+        enzygen2_utils.pdb_residues_to_sequential(str(structure), "A", [5])
+
+
+# --------------------------------------------------------------------------------------------- command lines
+# The expected lists are copied from tamarind-utils @ 902329d6f run_scripts/run_enzygen2.py (run_finetune, run_generate).
+
+BUILTIN_FINETUNE_AFTER_DATA = [
+    "--finetune-from-model", "{pretrained}", "--save-dir", "{save}", "--task", "geometric_protein_design", "--protein-task", "{task}",
+    "--dataset-impl-source", "raw", "--dataset-impl-target", "coor", "--data-stage", "finetuning",
+    "--criterion", "geometric_protein_ncbi_loss", "--encoder-factor", "1.0", "--decoder-factor", "1e-2",
+    "--arch", "geometric_protein_model_ncbi_esm", "--encoder-embed-dim", "1280", "--pretrained-esm-model", "esm2_t33_650M_UR50D",
+    "--egnn-mode", "rm-node", "--decoder-layers", "3", "--knn", "30", "--dropout", "{dropout}", "--optimizer", "adam",
+    "--adam-betas", "(0.9,0.98)", "--lr", "{lr}", "--lr-scheduler", "inverse_sqrt", "--stop-min-lr", "1e-10",
+    "--warmup-updates", "4000", "--warmup-init-lr", "1e-5", "--clip-norm", "0.0001", "--ddp-backend", "legacy_ddp",
+    "--log-format", "simple", "--log-interval", "10", "--max-tokens", "1024", "--update-freq", "1", "--max-update", "{max_update}",
+    "--max-epoch", "{epochs}", "--validate-after-updates", "0", "--validate-interval-updates", "0", "--save-interval-updates", "0",
+    "--valid-subset", "valid", "--max-sentences-valid", "8", "--validate-interval", "1", "--no-epoch-checkpoints",
+    "--no-last-checkpoints", "--keep-interval-updates", "1", "--skip-invalid-size-inputs-valid-test",
+]  # fmt: skip
+
+
+def test_finetune_command_is_the_builtin_runners_flag_for_flag(monkeypatch, tmp_path):
+    monkeypatch.setattr(train, "FROM_SCRATCH", False)
+    monkeypatch.setattr(train, "ESM_MODEL", "esm2_t33_650M_UR50D")
+    monkeypatch.setattr(train, "ENCODER_EMBED_DIM", "1280")
+    monkeypatch.setattr(train, "PRETRAINED_CHECKPOINT", Path("/pre/checkpoint_best.pt"))
+    hp = {"epochs": 7, "learningRate": 3e-4, "maxUpdate": 1234, "dropout": 0.25}
+    cmd = train.finetune_command(Path("/data/training.json"), "9606", Path("/save"), hp)
+    expected = [
+        a.format(pretrained="/pre/checkpoint_best.pt", save="/save", task="9606", dropout="0.25", lr="0.0003", max_update="1234", epochs="7")
+        for a in BUILTIN_FINETUNE_AFTER_DATA
+    ]
+    assert cmd[3] == "/data/training.json"
+    assert cmd[2].endswith("fairseq_cli/finetune.py") and cmd[1].endswith("enzygen2_hooks.py")
+    assert cmd[4:] == expected
+
+
+def test_generate_command_is_the_builtin_runners_flag_for_flag():
+    expected = [
+        "--task", "geometric_protein_design", "--protein-task", "562", "--dataset-impl-source", "raw", "--dataset-impl-target", "coor",
+        "--data-stage", "finetuning", "--path", "/ckpt.pt", "--batch-size", "1", "--results-path", "/res",
+        "--skip-invalid-size-inputs-valid-test", "--valid-subset", "test", "--generation", "--decoding-strategy", "top-p",
+        "--topp-probability", "0.4",
+    ]  # fmt: skip
+    cmd = predictor.generate_command(Path("/in.json"), Path("/ckpt.pt"), "562", Path("/res"), "top-p", "0.4")
+    assert cmd[3] == "/in.json" and cmd[4:] == expected
+    assert "--topp-probability" not in predictor.generate_command(Path("/in.json"), Path("/c"), "562", Path("/r"), "greedy", "0.4")
+
+
+@pytest.mark.parametrize(
+    "file_value, env_value, expected",
+    [(None, None, 50), (None, "12", 12), ("7", "12", 7), (7, None, 7), ("", "12", 12), (" 7.0", None, 7)],
+)
+def test_epochs_come_from_the_file_then_the_environment_then_the_default(monkeypatch, tmp_path, file_value, env_value, expected):
+    hp_file = tmp_path / "hp.json"
+    hp_file.write_text(json.dumps({} if file_value is None else {"epochs": file_value}))
+    monkeypatch.setenv("TAMARIND_HYPERPARAMETERS", str(hp_file))
+    monkeypatch.delenv("epochs", raising=False)
+    if env_value is not None:
+        monkeypatch.setenv("epochs", env_value)
+    assert train.settings()["epochs"] == expected
+    assert set(train.settings()) == {"epochs", "learningRate", "maxUpdate", "dropout"}
+
+
+# --------------------------------------------------------------------------------------------- reporter and tailer
+
+
+@pytest.fixture
+def run_dir(tmp_path, monkeypatch):
+    monkeypatch.setenv("TAMARIND_RUN_DIR", str(tmp_path / "run"))
+    monkeypatch.setenv("TAMARIND_OBJECTIVE", json.dumps({"metric": "val/loss", "mode": "min"}))
+    return tmp_path / "run"
+
+
+def metrics_lines(run_dir: Path) -> list[dict]:
+    path = run_dir / "metrics.jsonl"
+    return [json.loads(line) for line in path.read_text().splitlines()] if path.is_file() else []
+
+
+def inner(step, loss=1.0):
+    return {"kind": "log", "tag": "train_inner", "step": step,
+            "stats": {"loss": loss, "sequence loss": 2.0, "coordinate loss": 3.0, "sample size": 99, "lr": 1e-5, "gnorm": 0.5, "wall": 7}}  # fmt: skip
+
+
+def test_trainer_stats_become_sanitised_series_on_one_step_axis(run_dir):
+    reporter = train.Reporter(events_file=run_dir / "e.jsonl", sidecar={})
+    reporter.handle(inner(10))
+    reporter.handle({"kind": "print", "tag": "train", "step": 20, "stats": {"loss": 0.9, "sequence loss": 1.8, "coordinate loss": 2.7}})
+    reporter.handle({"kind": "print", "tag": "valid", "step": 20,
+                     "stats": {"loss": 0.8, "sequence loss": 1.6, "coordinate loss": 2.4, "best_loss": 0.8, "num_updates": 20}})  # fmt: skip
+    lines = metrics_lines(run_dir)
+    by_step = {}
+    for line in lines:
+        by_step.setdefault(line["step"], {}).update(line)
+    assert set(by_step[10]) >= {"train/loss", "train/sequence_loss", "train/coordinate_loss", "train/lr", "train/gnorm"}
+    assert "train/sample_size" not in by_step[10] and "train/wall" not in by_step[10]
+    assert by_step[20]["val/loss"] == 0.8 and by_step[20]["val/sequence_loss"] == 1.6 and by_step[20]["val/best_loss"] == 0.8
+    assert by_step[20]["train/loss"] == 0.9 and by_step[20]["epoch"] == 1
+    assert all(" " not in k for line in lines for k in line)
+
+
+def test_a_long_run_stays_under_the_series_cap(run_dir, monkeypatch):
+    monkeypatch.setattr(train, "THIN_AFTER", 100)
+    monkeypatch.setattr(train, "THIN_EVERY", 10)
+    reporter = train.Reporter(events_file=run_dir / "e.jsonl", sidecar={})
+    for i in range(1, 301):
+        reporter.handle(inner(i * 10))
+    points = [m for m in metrics_lines(run_dir) if "train/loss" in m]
+    assert len(points) == 100 + 20  # the first 100, then every 10th of the other 200
+
+
+def test_a_new_best_checkpoint_is_moved_recorded_and_acknowledged(run_dir, tmp_path):
+    events = tmp_path / "e.jsonl"
+    save_dir = tmp_path / "save"
+    save_dir.mkdir()
+    reporter = train.Reporter(events_file=events, sidecar={"ncbiId": "562", "tool": "t"})
+    for epoch, (step, loss) in enumerate([(100, 0.9), (200, 0.7)], start=1):
+        (save_dir / "checkpoint_best.pt").write_bytes(f"epoch{epoch}".encode())
+        reporter.handle({"kind": "print", "tag": "train", "step": step, "stats": {"loss": loss + 0.1}})
+        reporter.handle({"kind": "print", "tag": "valid", "step": step, "stats": {"loss": loss}})
+        reporter.handle({"kind": "best", "seq": epoch, "epoch": epoch, "updates": step, "val_loss": loss, "path": str(save_dir / "checkpoint_best.pt")})
+        assert Path(str(events) + ".ack").read_text() == str(epoch)
+        assert not (save_dir / "checkpoint_best.pt").exists()  # moved, not copied
+    ckpts = [json.loads(line) for line in (run_dir / "checkpoints.jsonl").read_text().splitlines()]
+    assert [(c["step"], c["metrics"]["val/loss"]) for c in ckpts] == [(100, 0.9), (200, 0.7)]
+    assert all(set(c["metrics"]) == {"val/loss"} for c in ckpts)  # no stale train stats: fairseq prints them after saving
+    directory = Path(ckpts[-1]["path"])
+    assert (directory / "checkpoint_best.pt").read_bytes() == b"epoch2"
+    sidecar = json.loads((directory / "tamarind_sidecar.json").read_text())
+    assert sidecar["ncbiId"] == "562" and sidecar["step"] == 200 and sidecar["valLoss"] == 0.7
+    reporter.finish()
+    finals = [m for m in metrics_lines(run_dir) if "final/val/loss" in m]
+    assert finals and finals[0]["final/best_step"] == 200.0
+
+
+def test_the_trainer_is_released_even_when_recording_fails(run_dir, tmp_path):
+    events = tmp_path / "e.jsonl"
+    reporter = train.Reporter(events_file=events, sidecar={})
+    with pytest.raises(Exception):  # noqa: B017 - the source file does not exist: the move fails
+        reporter.handle({"kind": "best", "seq": 4, "epoch": 1, "updates": 10, "val_loss": 1.0, "path": str(tmp_path / "missing.pt")})
+    assert Path(str(events) + ".ack").read_text() == "4"
+
+
+def test_finish_refuses_a_run_that_never_wrote_a_checkpoint(run_dir):
+    with pytest.raises(RuntimeError, match="no model to register"):
+        train.Reporter(events_file=run_dir / "e.jsonl", sidecar={}).finish()
+
+
+def test_tailer_reads_whole_lines_once_and_waits_for_a_half_written_one(tmp_path):
+    seen = []
+    path = tmp_path / "e.jsonl"
+    tailer = train.EventTailer(path, seen.append)
+    assert tailer.poll() == 0  # no file yet
+    path.write_text(json.dumps({"seq": 1}) + "\n" + '{"seq": 2')
+    assert tailer.poll() == 1 and seen == [{"seq": 1}]
+    with path.open("a") as handle:
+        handle.write("}\n" + json.dumps({"seq": 3}) + "\n")
+    assert tailer.poll() == 2 and seen == [{"seq": 1}, {"seq": 2}, {"seq": 3}]
+    assert tailer.poll() == 0
+
+
+def test_tailer_thread_and_the_final_pass_never_deliver_a_line_twice(tmp_path):
+    seen: list[int] = []
+    path = tmp_path / "e.jsonl"
+    tailer = train.EventTailer(path, lambda e: (time.sleep(0.01), seen.append(e["seq"])), poll_seconds=0.01).start()
+    with path.open("w") as handle:
+        for i in range(1, 41):
+            handle.write(json.dumps({"seq": i}) + "\n")
+            handle.flush()
+    stopper = threading.Thread(target=tailer.stop)
+    stopper.start()
+    stopper.join(timeout=30)
+    assert seen == list(range(1, 41))
+
+
+def test_a_handler_error_does_not_stop_the_tailer(tmp_path):
+    seen = []
+
+    def handler(event):
+        if event["seq"] == 2:
+            raise RuntimeError("boom")
+        seen.append(event["seq"])
+
+    path = tmp_path / "e.jsonl"
+    path.write_text("".join(json.dumps({"seq": i}) + "\n" for i in (1, 2, 3)))
+    tailer = train.EventTailer(path, handler)
+    assert tailer.poll() == 3 and seen == [1, 3] and isinstance(tailer.error, RuntimeError)
+
+
+# --------------------------------------------------------------------------------------------- predictor
+
+
+def test_a_blank_taxonomy_id_falls_back_to_the_models_sidecar(tmp_path, monkeypatch):
+    instance = predictor.Enzygen2Predictor()
+    instance.sidecar = {"ncbiId": "9606"}
+    instance.checkpoint = tmp_path / "c.pt"
+    structure = write_structure(tmp_path / "a.pdb")
+    captured = {}
+
+    def fake_generate(data_path, checkpoint, protein_task, *rest):
+        captured["task"] = protein_task
+        raise RuntimeError("stop here")
+
+    monkeypatch.setattr(predictor, "generate_command", fake_generate)
+    with pytest.raises(RuntimeError, match="stop here"):
+        instance.predict({"pdbFile": str(structure), "motif": "3,4", "ncbiId": ""})
+    assert captured["task"] == "9606"
+    with pytest.raises(RuntimeError, match="stop here"):
+        instance.predict({"pdbFile": str(structure), "motif": "3,4", "ncbiId": "562"})
+    assert captured["task"] == "562"
+    instance.sidecar = {}
+    with pytest.raises(data_prep.InputError, match="Missing required field 'ncbiId'"):
+        instance.predict({"pdbFile": str(structure), "motif": "3,4"})
+
+
+@pytest.mark.parametrize(
+    "settings, message",
+    [
+        ({"numDesigns": 0}, "numDesigns must be at least 1"),
+        ({"numDesigns": "x"}, "numDesigns must be a whole number"),
+        ({"toppProbability": 1.5}, "toppProbability must be between 0.01 and 1.0"),
+        ({"toppProbability": "abc"}, "toppProbability must be a number"),
+        ({"decodingStrategy": "beam"}, "decodingStrategy must be one of"),
+    ],
+)
+def test_predictor_input_refusals(tmp_path, settings, message):
+    instance = predictor.Enzygen2Predictor()
+    instance.sidecar = {"ncbiId": "562"}
+    instance.checkpoint = tmp_path / "c.pt"
+    structure = write_structure(tmp_path / "a.pdb")
+    with pytest.raises(data_prep.InputError, match=message):
+        instance.predict({"pdbFile": str(structure), "motif": "3,4", **settings})
+
+
+def test_generation_rows_average_only_the_designed_positions(tmp_path):
+    (tmp_path / "protein.txt").write_text("M K T\nA A A\n")
+    (tmp_path / "src.seq.txt").write_text("M G T\nA G A\n")
+    # motif positions are 0.0 (kept, not sampled); only positive ones are averaged
+    (tmp_path / "log_likelihood.txt").write_text("0.5 0.0 0.9\n0.0 0.0 0.0\n")
+    rows = enzygen2_utils.generation_rows(str(tmp_path))
+    assert rows == [
+        {"design_id": "design_1", "sequence": "MKT", "source_sequence": "MGT", "log_likelihood": 0.7, "sequence_length": 3},
+        {"design_id": "design_2", "sequence": "AAA", "source_sequence": "AGA", "log_likelihood": 0.0, "sequence_length": 3},
+    ]
+
+
+def test_tm_track_names_sanitise_fairseq_stat_names():
+    assert tm_track.metric_name("sequence loss") == "sequence_loss"
