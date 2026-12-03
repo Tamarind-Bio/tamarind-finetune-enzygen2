@@ -219,6 +219,7 @@ class Reporter:
         self.stride = stride or tm_track.Stride()  # called with the count of inner lines seen; True keeps this one
         self.logged_inner = 0
         self.last_valid: dict[str, float] = {}
+        self.last_valid_step: int | None = None  # the update count that `last_valid` was printed at
 
     def handle(self, event: dict) -> None:
         kind = event.get("kind")
@@ -253,14 +254,18 @@ class Reporter:
             tm_track.log({"epoch": self.epoch}, step=step)
         elif tag == "valid":
             self.last_valid = tm_track.numeric(select(stats, VALID_STATS), prefix="val/")
+            self.last_valid_step = step
             tm_track.log(select(stats, VALID_STATS), step=step, prefix="val/")
 
     def on_best(self, event: dict) -> None:
         step = int(event["updates"])
         # Only the validation stats: fairseq prints the epoch's train summary AFTER it has validated and saved, so the train stats
         # seen so far are the previous epoch's. (The epoch's own train/* are logged at this same step a moment later.)
-        metrics = dict(self.last_valid)
-        if OBJECTIVE_METRIC not in metrics and event.get("val_loss") is not None:
+        # The best event carries the loss fairseq compared, so it is the objective of this checkpoint; the validation line is the same epoch's
+        # only if it was printed at this update count. When that line was lost (a stats event that could not be written is only reported) the
+        # previous epoch's numbers must not be recorded under this checkpoint, or the registered best and the reported final loss would differ.
+        metrics = dict(self.last_valid) if self.last_valid_step == step else {}
+        if event.get("val_loss") is not None:
             metrics[OBJECTIVE_METRIC] = event["val_loss"]
         objective = metrics.get(OBJECTIVE_METRIC)
         if isinstance(objective, bool) or not isinstance(objective, (int, float)) or not math.isfinite(objective):

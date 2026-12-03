@@ -10,7 +10,7 @@ import types
 from pathlib import Path
 
 import pytest
-from conftest import TAXON, write_structure, write_training_json
+from conftest import TAXON, write_numbered_structure, write_structure, write_training_json
 
 import data_prep
 import enzygen2_utils
@@ -668,6 +668,28 @@ def test_a_stats_event_that_cannot_be_written_is_only_reported(hooked, tmp_path,
     assert "could not write an event" in capsys.readouterr().err
 
 
+def test_a_best_event_is_recorded_under_its_own_loss_when_the_validation_line_was_lost(run_dir, tmp_path):
+    """A stats event that cannot be written is only reported. The best event that follows carries the loss fairseq compared: the previous
+    epoch's validation line must not stand in for it (that recorded 0.9 for the new checkpoint and kept best_step at 100)."""
+    events = tmp_path / "e.jsonl"
+    save_dir = tmp_path / "save"
+    save_dir.mkdir()
+    reporter = train.Reporter(events_file=events, sidecar={})
+    (save_dir / "checkpoint_best.pt").write_bytes(b"epoch1")
+    reporter.handle({"kind": "print", "tag": "valid", "step": 100, "stats": {"loss": 0.9, "sequence loss": 1.0, "coordinate loss": 2.0}})
+    reporter.handle({"kind": "best", "seq": 1, "epoch": 1, "updates": 100, "val_loss": 0.9, "path": str(save_dir / "checkpoint_best.pt")})
+    (save_dir / "checkpoint_best.pt").write_bytes(b"epoch2")  # epoch 2: no valid line arrives
+    reporter.handle({"kind": "best", "seq": 2, "epoch": 2, "updates": 200, "val_loss": 0.7, "path": str(save_dir / "checkpoint_best.pt")})
+    ckpts = [json.loads(line) for line in (run_dir / "checkpoints.jsonl").read_text().splitlines()]
+    assert [(c["step"], c["metrics"]) for c in ckpts] == [
+        (100, {"val/loss": 0.9, "val/sequence_loss": 1.0, "val/coordinate_loss": 2.0}),
+        (200, {"val/loss": 0.7}),  # its own loss, and none of epoch 1's other numbers
+    ]
+    reporter.finish()
+    final = next(m for m in metrics_lines(run_dir) if "final/val/loss" in m)
+    assert final["final/val/loss"] == 0.7 and final["final/best_step"] == 200.0
+
+
 def test_finish_refuses_a_run_that_never_wrote_a_checkpoint(run_dir):
     with pytest.raises(RuntimeError, match="no model to register"):
         train.Reporter(events_file=run_dir / "e.jsonl", sidecar={}).finish()
@@ -738,6 +760,46 @@ def test_a_blank_taxonomy_id_falls_back_to_the_models_sidecar(tmp_path, monkeypa
     instance.sidecar = {}
     with pytest.raises(data_prep.InputError, match="Missing required field 'ncbiId'"):
         instance.predict({"pdbFile": str(structure), "motif": "3,4"})
+
+
+INSERTION_CODED = [(98, ""), (99, ""), (100, ""), (100, "A"), (101, ""), (102, "")]  # 100 and 100A: two residues, one number
+
+
+def test_residue_numbers_that_two_residues_share_are_found(tmp_path):
+    plain = write_numbered_structure(tmp_path / "plain.pdb", [(n, "") for n in range(98, 104)])
+    coded = write_numbered_structure(tmp_path / "coded.pdb", INSERTION_CODED)
+    assert data_prep.ambiguous_residue_numbers(plain, "A") == set()
+    assert data_prep.ambiguous_residue_numbers(coded, "A") == {100}
+    assert data_prep.ambiguous_residue_numbers(coded, "B") == set()  # another chain: nothing to be ambiguous about
+
+
+def test_the_vendored_mapping_keeps_the_later_residue_which_is_why_the_motif_is_checked(tmp_path):
+    """The behaviour that makes a motif number two residues share unusable (measured, and why predictor refuses it)."""
+    coded = write_numbered_structure(tmp_path / "coded.pdb", INSERTION_CODED)
+    assert len(enzygen2_utils.parse_structure_file(str(coded), "A")[0]) == 6  # all six residues are in the design
+    assert enzygen2_utils.pdb_residues_to_sequential(str(coded), "A", [99, 100, 101]) == [1, 3, 4]  # 100 is position 3: the residue 100A
+
+
+@pytest.mark.parametrize("motif, clash", [("100", "100"), ("99,100", "100"), ("101, 100 ,102", "100")])
+def test_a_motif_number_two_residues_share_is_refused(tmp_path, monkeypatch, motif, clash):
+    instance = predictor.Enzygen2Predictor()
+    instance.sidecar = {"ncbiId": "562"}
+    instance.checkpoint = tmp_path / "c.pt"
+    structure = write_numbered_structure(tmp_path / "coded.pdb", INSERTION_CODED)
+    monkeypatch.setattr(predictor, "generate_command", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("stop here")))
+    with pytest.raises(data_prep.InputError, match=f"Residue number\\(s\\) {clash} occur more than once among the amino-acid residues of chain A"):
+        instance.predict({"pdbFile": str(structure), "motif": motif})
+
+
+def test_a_motif_that_avoids_the_shared_numbers_still_designs(tmp_path, monkeypatch):
+    """The residues around an insertion are unambiguous: only the numbers two residues share are refused."""
+    instance = predictor.Enzygen2Predictor()
+    instance.sidecar = {"ncbiId": "562"}
+    instance.checkpoint = tmp_path / "c.pt"
+    structure = write_numbered_structure(tmp_path / "coded.pdb", INSERTION_CODED)
+    monkeypatch.setattr(predictor, "generate_command", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("stop here")))
+    with pytest.raises(RuntimeError, match="stop here"):  # got past every check
+        instance.predict({"pdbFile": str(structure), "motif": "98,99,101,102"})
 
 
 def test_the_design_taxonomy_id_is_checked_against_the_upstream_table(tmp_path, monkeypatch):

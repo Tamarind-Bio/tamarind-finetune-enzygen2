@@ -71,6 +71,18 @@ def write_structure(path: Path, length: int = 24, chain: str = "A", first_residu
     return path
 
 
+def write_numbered_structure(path: Path, residues: list[tuple[int, str]], chain: str = "A") -> Path:
+    """A CA-only PDB of one chain whose residues carry the given (number, insertion code) pairs, in file order."""
+    rng = random.Random(5)
+    lines = []
+    for i, ((number, icode), (x, y, z)) in enumerate(zip(residues, backbone(len(residues), rng))):
+        lines.append(
+            f"ATOM  {i + 1:5d}  CA  {THREE[AMINO[i % len(AMINO)]]} {chain}{number:4d}{icode or ' '}   {x:8.3f}{y:8.3f}{z:8.3f}  1.00  0.00           C  "
+        )
+    path.write_text("\n".join(lines) + "\nEND\n")
+    return path
+
+
 @pytest.fixture
 def training_json(tmp_path) -> Path:
     return write_training_json(tmp_path / "training.json")

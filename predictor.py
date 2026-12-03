@@ -123,6 +123,14 @@ class Enzygen2Predictor:
             raise data_prep.InputError(f"toppProbability must be between 0.01 and 1.0, got {topp_value}")
 
         data_prep.check_structure(structure, chain)
+        # a motif number that two residues carry (an insertion code, 100 and 100A) would silently mean the later one
+        clash = sorted(set(pdb_numbers) & data_prep.ambiguous_residue_numbers(structure, chain))
+        if clash:
+            raise data_prep.InputError(
+                f"Residue number(s) {', '.join(map(str, clash))} occur more than once among the amino-acid residues of chain {chain} "
+                "(an insertion code, such as 100 and 100A), and the motif names residues by number alone, so it "
+                "cannot say which one is meant. Choose a template without them, or renumber the chain."
+            )
         # PDB residue numbers (1-indexed, may have gaps) -> 0-indexed positions among the chain's C-alpha residues
         motif = ",".join(str(i) for i in enzygen2_utils.pdb_residues_to_sequential(structure, chain, pdb_numbers))
 

@@ -123,6 +123,8 @@ def test_the_best_checkpoint_was_moved_into_the_registered_directory(trained):
     run_dir, _ = trained
     ckpts = records(run_dir / "checkpoints.jsonl")
     assert ckpts and all(c["metrics"].get("val/loss") is not None for c in ckpts)
+    # the validation line of the epoch is matched to its best event by the update count: both parts of the loss are recorded with it
+    assert all({"val/sequence_loss", "val/coordinate_loss"} <= set(c["metrics"]) for c in ckpts)
     best = min((c for c in ckpts if Path(c["path"]).is_dir()), key=lambda c: c["metrics"]["val/loss"])
     directory = Path(best["path"])
     assert (directory / "checkpoint_best.pt").stat().st_size > 1_000_000

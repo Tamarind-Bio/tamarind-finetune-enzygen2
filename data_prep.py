@@ -229,6 +229,31 @@ def dataset_rows(data: dict[str, Any], split: str) -> list[str]:
     return [f"{key}:{pid}" for key, name, block in consumed_splits(data) if name == split for pid in block.get("protein_id", [])]
 
 
+def ambiguous_residue_numbers(path: str | os.PathLike[str], chain: str) -> set[int]:
+    """Residue numbers that more than one residue of the design carries: `100` and `100A` (an insertion code).
+
+    The motif names residues by number alone and `enzygen2_utils.pdb_residues_to_sequential` keeps one position per number, the LAST in
+    file order (`pdb_to_idx[residue.get_id()[1]] = idx`, run_scripts/enzygen2_utils.py:110 at the pin, as vendored). Measured: with residues
+    99, 100, 100A, 101 the sequence holds all four, a motif of 100 keeps position 3 (the residue 100A) instead of 2, silently. The residues are
+    the ones the design reads: amino-acid residues with a C-alpha atom, chain `chain` of the first model."""
+    from Bio.PDB import MMCIFParser, PDBParser
+
+    import enzygen2_utils
+
+    parser = MMCIFParser(QUIET=True) if str(path).endswith(".cif") else PDBParser(QUIET=True)
+    structure = parser.get_structure("check", str(path))
+    seen: set[int] = set()
+    repeated: set[int] = set()
+    for ch in next(iter(structure), []):
+        if ch.id != chain:
+            continue
+        for residue in ch:
+            if residue.has_id("CA") and residue.get_resname() in enzygen2_utils.THREE2ONE:
+                number = residue.get_id()[1]
+                (repeated if number in seen else seen).add(number)
+    return repeated
+
+
 def whole_number(name: str, value: Any) -> int:
     """`value` as an int. A number with a fractional part (1.9, "2.5"), a non-finite one (nan, inf), a boolean or text that is not a number is
     refused: `int(float(value))` truncated 1.9 to 1 and the run went on with fewer designs than asked. 2, 2.0, "2" and "2.0" all read as 2.
