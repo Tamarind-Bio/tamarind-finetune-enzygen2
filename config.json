@@ -60,6 +60,7 @@
       "maxUpdate": {
         "type": "int",
         "default": 300000,
+        "min": 1,
         "displayName": "Max updates",
         "description": "Stop after this many optimizer updates"
       },

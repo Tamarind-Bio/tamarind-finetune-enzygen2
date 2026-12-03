@@ -254,13 +254,27 @@ def ambiguous_residue_numbers(path: str | os.PathLike[str], chain: str) -> set[i
     return repeated
 
 
-def whole_number(name: str, value: Any) -> int:
-    """`value` as an int. A number with a fractional part (1.9, "2.5"), a non-finite one (nan, inf), a boolean or text that is not a number is
-    refused: `int(float(value))` truncated 1.9 to 1 and the run went on with fewer designs than asked. 2, 2.0, "2" and "2.0" all read as 2.
+def whole_number(name: str, value: Any, minimum: int | None = None, maximum: int | None = None) -> int:
+    """`value` as an int, within `minimum` and `maximum` when given. A number with a fractional part (1.9, "2.5"), a non-finite one
+    (nan, inf), a boolean or text that is not a number is refused: `int(float(value))` truncated 1.9 to 1 and the run went on with fewer
+    designs than asked. 2, 2.0, "2" and "2.0" all read as 2.
 
     The built-in's `int(os.environ[...])` (run_enzygen2.py:72, :164) raised ValueError on any decimal text; whole numbers written with a
-    point, which a number field may send, are still read here."""
+    point, which a number field may send, are still read here.
+
+    The bounds are the ones config.json advertises (a test keeps them equal), enforced for a value that arrives by another road than the
+    form. fairseq reads `--max-update 0` and `--max-epoch 0` as "no limit" and a negative one as "stop at once" (measured), and the
+    stride for the metric series is sized from these numbers."""
     refusal = InputError(f"{name} must be a whole number, got {value!r}")
+    number = _read_whole(value, refusal)
+    if minimum is not None and number < minimum or maximum is not None and number > maximum:
+        if maximum is None:
+            raise InputError(f"{name} must be at least {minimum}, got {value!r}")
+        raise InputError(f"{name} must be between {minimum} and {maximum}, got {value!r}")
+    return number
+
+
+def _read_whole(value: Any, refusal: InputError) -> int:
     if isinstance(value, bool):
         raise refusal
     if isinstance(value, int):

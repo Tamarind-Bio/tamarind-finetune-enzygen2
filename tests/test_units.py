@@ -433,6 +433,53 @@ def test_a_learning_rate_of_zero_or_more_is_read(monkeypatch, tmp_path, value, e
     assert train.settings()["learningRate"] == expected
 
 
+def set_hyperparameter(monkeypatch, tmp_path, name, value, source):
+    hp_file = tmp_path / "hp.json"
+    hp_file.write_text(json.dumps({name: value} if source == "file" else {}))
+    monkeypatch.setenv("TAMARIND_HYPERPARAMETERS", str(hp_file))
+    for other in ("epochs", "learningRate", "maxUpdate", "dropout"):
+        monkeypatch.delenv(other, raising=False)
+    if source == "env":
+        monkeypatch.setenv(name, str(value))
+
+
+@pytest.mark.parametrize("source", ["file", "env"])
+@pytest.mark.parametrize(
+    "name, value, message",
+    [
+        ("maxUpdate", 0, "maxUpdate must be at least 1"),  # fairseq reads 0 as "no limit" (measured)
+        ("maxUpdate", "0", "maxUpdate must be at least 1"),
+        ("maxUpdate", -5, "maxUpdate must be at least 1"),  # ... and a negative one as "stop after the first update"
+        ("maxUpdate", 1.5, "maxUpdate must be a whole number"),
+        ("epochs", 0, "epochs must be between 1 and 200"),  # 0 is "no limit" too
+        ("epochs", -2, "epochs must be between 1 and 200"),  # a negative one trains nothing
+        ("epochs", 201, "epochs must be between 1 and 200"),
+    ],
+)
+def test_a_whole_number_setting_outside_its_range_is_refused(monkeypatch, tmp_path, source, name, value, message):
+    set_hyperparameter(monkeypatch, tmp_path, name, value, source)
+    with pytest.raises(data_prep.InputError, match=message):
+        train.settings()
+
+
+def test_every_bound_config_json_advertises_is_enforced_by_settings(monkeypatch, tmp_path):
+    """The schema's min and max are what the form and the API check; settings() must hold a value that arrives another way to the same
+    ones. Read from the file, so a bound added to config.json without a runtime check fails here."""
+    spec = json.loads((Path(__file__).resolve().parent.parent / "config.json").read_text())["finetune"]["hyperparameters"]
+    bounded = {name: entry for name, entry in spec.items() if "min" in entry or "max" in entry}
+    assert set(bounded) == {"epochs", "learningRate", "maxUpdate"}  # the numeric settings the form gives a range
+    for name, entry in bounded.items():
+        step = 1 if entry["type"] == "int" else 1e-3
+        for source in ("file", "env"):
+            for key, outside in (("min", -step), ("max", step)):
+                if key in entry:
+                    set_hyperparameter(monkeypatch, tmp_path, name, entry[key] + outside, source)
+                    with pytest.raises(data_prep.InputError):
+                        train.settings()
+                    set_hyperparameter(monkeypatch, tmp_path, name, entry[key], source)  # the bound itself is allowed
+                    assert train.settings()[name] == entry[key]
+
+
 def test_the_schema_advertises_the_enforced_learning_rate_bound():
     block = json.loads((Path(__file__).resolve().parent.parent / "config.json").read_text())["finetune"]["hyperparameters"]["learningRate"]
     assert block["min"] == 0

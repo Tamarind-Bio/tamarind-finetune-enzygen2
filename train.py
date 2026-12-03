@@ -46,9 +46,9 @@ OBJECTIVE_METRIC = "val/loss"
 # Defaults of the built-in form (web job_settings.js `enzygen2-finetune`).
 DEFAULTS = {"epochs": 50, "learningRate": 5e-5, "maxUpdate": 300000, "dropout": 0.3}
 CASTS: dict[str, Callable[[Any], Any]] = {
-    "epochs": lambda v: data_prep.whole_number("epochs", v),
+    "epochs": lambda v: data_prep.whole_number("epochs", v, minimum=1, maximum=200),  # config.json min and max
     "learningRate": lambda v: data_prep.non_negative_number("learningRate", v),
-    "maxUpdate": lambda v: data_prep.whole_number("maxUpdate", v),
+    "maxUpdate": lambda v: data_prep.whole_number("maxUpdate", v, minimum=1),  # config.json min
     "dropout": float,
 }
 

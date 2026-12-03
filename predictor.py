@@ -108,9 +108,7 @@ class Enzygen2Predictor:
             )
         if self.taxonomy is not None:
             data_prep.check_taxonomy([ncbi_id], ncbi_id, self.taxonomy, "ncbiId")
-        num_designs = data_prep.whole_number("numDesigns", _setting(inputs, "numDesigns", DEFAULT_NUM_DESIGNS))
-        if num_designs < 1:
-            raise data_prep.InputError(f"numDesigns must be at least 1, got {num_designs}")
+        num_designs = data_prep.whole_number("numDesigns", _setting(inputs, "numDesigns", DEFAULT_NUM_DESIGNS), minimum=1)  # config.json lowerBound
         decoding = str(_setting(inputs, "decodingStrategy", DEFAULT_DECODING))
         if decoding not in DECODING_STRATEGIES:
             raise data_prep.InputError(f"decodingStrategy must be one of {', '.join(DECODING_STRATEGIES)}, got {decoding!r}")

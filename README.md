@@ -55,7 +55,7 @@ nothing else is refused, because fairseq stops on an empty subset.
 | `proteinTask` | input (text) | required | | The key in your JSON that names the family: an NCBI taxonomy id. It selects the taxonomy embedding, and is stored with the model as the default taxonomy id for design. |
 | `epochs` | hyperparameter (int) | 50 | 1 to 200 | Maximum number of epochs. |
 | `learningRate` | hyperparameter (float) | 5e-5 | 0 or more | Peak learning rate; inverse-square-root schedule after 4,000 warmup updates from 1e-5. A run of fewer than 4,000 updates never leaves warmup. |
-| `maxUpdate` | hyperparameter (int) | 300000 | none | Stop after this many updates. |
+| `maxUpdate` | hyperparameter (int) | 300000 | 1 or more | Stop after this many updates. |
 | `dropout` | hyperparameter (float) | 0.3 | none | Passed to fairseq as `--dropout`, which the pinned EnzyGen2 model never applies (the encoder is the pretrained ESM-2 with attention dropout fixed at 0.3, the decoder has none): **it has no effect on training**, any value gives the same run. Kept because the built-in tool has the field. |
 
 Fixed, as in the built-in tool: Adam (0.9, 0.98), gradient clipping 0.0001, 1,024 tokens per batch, 3 decoder layers, 30 nearest neighbours,
@@ -129,6 +129,8 @@ Only what the platform forces or tracking needs:
   (a 1,023 or 1,024 residue template passed the built-in check and then failed inside generation). A `learningRate` below 0 or not a number is refused too (a negative peak rate does not stop fairseq's own Adam; the schedule turns negative after the
   4,000 warmup updates and trains uphill). `numDesigns`, `epochs` and `maxUpdate` that are not whole numbers (`1.9`, `inf`) are refused with a message;
   the built-in tool's `int()` stopped on any decimal text, and truncating `1.9` to 1 would have run fewer designs than asked.
+  The ranges of `epochs` (1 to 200) and `maxUpdate` (1 or more) are held for a value that arrives another way than the form too: fairseq reads 0 for either as
+  "no limit" and a negative one as "stop at once", which is not what "stop after this many" says.
   A motif number that two residues of the template share (insertion codes: `100` and `100A`) is refused too; the built-in tool's mapping kept the later
   residue for that number without saying so, so the wrong residue was preserved.
 - **Timeout 24 h**, the SDK's maximum; the built-in tool had the platform's 16 h default. Resources for training are unchanged (L40S, 24Gi, 3 CPUs).
