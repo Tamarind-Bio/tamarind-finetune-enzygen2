@@ -40,6 +40,8 @@ splits and all five lists; any other key that has a `train` or `valid` object ne
 what the trainer reads), and the run is refused up front, naming the key, if one is missing. In every `train` and `valid` object, `seq`, `coor`,
 `motif` and `protein_id` must be lists of strings with the same number of entries (one per protein): upstream pairs them by position, so a
 shorter list stops training and an extra entry shifts the proteins after it onto the wrong ids and labels. (`pdb` is never read, so it is not checked.)
+Each `coor` string must hold three finite numbers per residue of its own `seq` (so `3 x len(seq)` comma-separated values; `nan` and `inf` are refused), and
+at least one protein must be in a `train` split and one in a `valid` split, counted over all keys.
 
 ## Settings
 
@@ -48,7 +50,7 @@ shorter list stops training and an extra entry shifts the proteins after it onto
 | `dataFile` | input (file, `.json`) | required | | The training data above. |
 | `proteinTask` | input (text) | required | | The key in your JSON that names the family: an NCBI taxonomy id. It selects the taxonomy embedding, and is stored with the model as the default taxonomy id for design. |
 | `epochs` | hyperparameter (int) | 50 | 1 to 200 | Maximum number of epochs. |
-| `learningRate` | hyperparameter (float) | 5e-5 | none | Peak learning rate; inverse-square-root schedule after 4,000 warmup updates from 1e-5. A run of fewer than 4,000 updates never leaves warmup. |
+| `learningRate` | hyperparameter (float) | 5e-5 | 0 or more | Peak learning rate; inverse-square-root schedule after 4,000 warmup updates from 1e-5. A run of fewer than 4,000 updates never leaves warmup. |
 | `maxUpdate` | hyperparameter (int) | 300000 | none | Stop after this many updates. |
 | `dropout` | hyperparameter (float) | 0.3 | none | Passed to fairseq as `--dropout`, which the pinned EnzyGen2 model never applies (the encoder is the pretrained ESM-2 with attention dropout fixed at 0.3, the decoder has none): **it has no effect on training**, any value gives the same run. Kept because the built-in tool has the field. |
 
@@ -110,14 +112,16 @@ Only what the platform forces or tracking needs:
   the move is done before it can overwrite the file. The registered model is that same `checkpoint_best.pt` the built-in tool uploaded, plus a sidecar.
 - **Every taxonomy key is checked up front.** The built-in tool checked only the `proteinTask` key and let a malformed block under another key fail
   inside training; here a train or valid object that is not an object, lacks `seq`, `coor`, `motif` or `protein_id`, or holds them as anything but lists
-  of strings of equal length, or whose taxonomy key is not in upstream's table, is refused at the start naming its key. `ncbiId` at design time is
+  of strings of equal length, whose `coor` strings do not match their sequences, with no training or no validation protein at all, or whose taxonomy key is not in upstream's table,
+  is refused at the start naming its key. `ncbiId` at design time is
   checked against the same table.
   Files that train fine in both tools are accepted in both. A run whose newest best checkpoint could not be recorded now fails instead of registering an older one.
 - **The structure check counts the residues the design reads, and a whole-number setting must be whole.** The built-in tool's submit check counted
   every model of the file and every residue with a C-alpha atom, so a 100-residue NMR ensemble of 20 models was refused as 2,000 residues and a
   calcium ion in the chain counted as a residue; here the limit applies to the amino-acid C-alpha residues of the chain in the first model,
   the ones the design is made from, and is 1,022 rather than 1,024 because fairseq adds a start and an end token to a 1,024-position task limit
-  (a 1,023 or 1,024 residue template passed the built-in check and then failed inside generation). `numDesigns`, `epochs` and `maxUpdate` that are not whole numbers (`1.9`, `inf`) are refused with a message;
+  (a 1,023 or 1,024 residue template passed the built-in check and then failed inside generation). A `learningRate` below 0 or not a number is refused too (a negative peak rate does not stop fairseq's own Adam; the schedule turns negative after the
+  4,000 warmup updates and trains uphill). `numDesigns`, `epochs` and `maxUpdate` that are not whole numbers (`1.9`, `inf`) are refused with a message;
   the built-in tool's `int()` stopped on any decimal text, and truncating `1.9` to 1 would have run fewer designs than asked.
 - **Timeout 24 h**, the SDK's maximum; the built-in tool had the platform's 16 h default. Resources for training are unchanged (L40S, 24Gi, 3 CPUs).
 - **`ncbiId` is optional when designing**: the built-in tool made you type the taxonomy id again and never checked it against the finetune; here a

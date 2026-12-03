@@ -60,6 +60,25 @@ def test_dataset_rows_cover_every_key_in_the_file(tmp_path):
         (lambda d: d[TAXON]["train"]["motif"].pop(), TAXON, "same number of entries.*seq 6, coor 6, motif 5, protein_id 6"),
         (lambda d: d.__setitem__("9606", {"train": {**d[TAXON]["train"], "seq": d[TAXON]["train"]["seq"][:-1]}}), TAXON,
          "'train' split of taxonomy entry '9606' must have the same number of entries.*seq 5, coor 6"),
+        # a coordinate string is three finite numbers per residue of its own sequence (24 residues here)
+        (lambda d: d[TAXON]["train"]["coor"].__setitem__(0, d[TAXON]["train"]["coor"][0] + ",1.0"), TAXON,
+         "coordinates of protein 'tr_0' \\(entry 0\\) has 73 comma-separated values for a sequence of 24 residues"),
+        (lambda d: d[TAXON]["train"]["coor"].__setitem__(0, d[TAXON]["train"]["coor"][0] + ","), TAXON, "has 73 comma-separated values"),
+        (lambda d: d[TAXON]["valid"]["coor"].__setitem__(1, ",".join(d[TAXON]["valid"]["coor"][1].split(",")[:-3])), TAXON,
+         "'valid' split of taxonomy entry '562': the coordinates of protein 'va_1' \\(entry 1\\) has 69 comma-separated values"),
+        (lambda d: d[TAXON]["train"]["seq"].__setitem__(2, d[TAXON]["train"]["seq"][2] + "A"), TAXON,
+         "coordinates of protein 'tr_2' \\(entry 2\\) has 72 comma-separated values for a sequence of 25 residues"),
+        (lambda d: d[TAXON]["train"]["coor"].__setitem__(1, "abc," + d[TAXON]["train"]["coor"][1].split(",", 1)[1]), TAXON,
+         "protein 'tr_1' \\(entry 1\\) contain 'abc', which is not a finite number"),
+        (lambda d: d[TAXON]["train"]["coor"].__setitem__(1, "nan," + d[TAXON]["train"]["coor"][1].split(",", 1)[1]), TAXON,
+         "contain 'nan', which is not a finite number"),
+        (lambda d: d[TAXON]["train"]["coor"].__setitem__(1, "inf," + d[TAXON]["train"]["coor"][1].split(",", 1)[1]), TAXON,
+         "contain 'inf', which is not a finite number"),
+        # an empty subset stops fairseq ("The dataset is empty"), and with no validation loss there is no checkpoint to register
+        (lambda d: d[TAXON].__setitem__("train", {k: [] for k in ("seq", "coor", "motif", "protein_id", "pdb")}), TAXON,
+         "no proteins in any 'train' split"),
+        (lambda d: d[TAXON].__setitem__("valid", {k: [] for k in ("seq", "coor", "motif", "protein_id", "pdb")}), TAXON,
+         "no proteins in any 'valid' split"),
     ],
 )
 def test_training_json_refusals(tmp_path, mutate, task, message):
@@ -142,6 +161,27 @@ def test_main_checks_the_training_file_against_the_taxonomy_table_in_the_upstrea
     monkeypatch.setattr(train, "ENZYGEN2_DIR", tmp_path)
     with pytest.raises(data_prep.InputError, match="training file key 'myoglobin' is not in EnzyGen2's taxonomy table"):
         train.main()
+
+
+def test_an_empty_split_is_fine_when_another_key_has_proteins(tmp_path):
+    """The trainer concatenates every key, so only the total must be above 0 for each subset."""
+    path = write_training_json(tmp_path / "a.json")
+    data = json.loads(path.read_text())
+    data["9606"] = json.loads(json.dumps(data[TAXON]))
+    data[TAXON]["train"] = data[TAXON]["valid"] = {k: [] for k in ("seq", "coor", "motif", "protein_id", "pdb")}
+    path.write_text(json.dumps(data))
+    loaded = data_prep.load_training_data(path, TAXON)
+    assert len(data_prep.dataset_rows(loaded, "train")) == 6 and len(data_prep.dataset_rows(loaded, "valid")) == 3
+
+
+def test_whitespace_around_a_sequence_or_coordinates_is_what_upstream_strips(tmp_path):
+    path = write_training_json(tmp_path / "a.json")
+    data = json.loads(path.read_text())
+    data[TAXON]["train"]["seq"][0] = " " + data[TAXON]["train"]["seq"][0] + "\n"
+    data[TAXON]["train"]["coor"][0] = "  " + data[TAXON]["train"]["coor"][0] + " "
+    data[TAXON]["train"]["coor"][1] = data[TAXON]["train"]["coor"][1].replace(",", " , ", 3)
+    path.write_text(json.dumps(data))
+    assert data_prep.load_training_data(path, TAXON)
 
 
 def test_the_pdb_list_is_not_checked_because_upstream_never_reads_it(tmp_path):
@@ -297,6 +337,34 @@ def test_a_fractional_whole_number_hyperparameter_is_refused_not_truncated(monke
     monkeypatch.setenv("TAMARIND_HYPERPARAMETERS", str(hp_file))
     with pytest.raises(data_prep.InputError, match=f"{name} must be a whole number"):
         train.settings()
+
+
+@pytest.mark.parametrize("source", ["file", "env"])
+@pytest.mark.parametrize("value", [-0.001, "-1e-5", "nan", "inf", "abc", True])
+def test_a_negative_or_non_finite_learning_rate_is_refused(monkeypatch, tmp_path, source, value):
+    """fairseq's own Adam does not check it and the schedule keeps its sign, so the run would train uphill after the warmup."""
+    hp_file = tmp_path / "hp.json"
+    hp_file.write_text(json.dumps({"learningRate": value} if source == "file" else {}))
+    monkeypatch.setenv("TAMARIND_HYPERPARAMETERS", str(hp_file))
+    monkeypatch.delenv("learningRate", raising=False)
+    if source == "env":
+        monkeypatch.setenv("learningRate", str(value))
+    with pytest.raises(data_prep.InputError, match="learningRate must be a number of 0 or more"):
+        train.settings()
+
+
+@pytest.mark.parametrize("value, expected", [(0, 0.0), ("0", 0.0), (5e-5, 5e-5), ("1e-4", 1e-4), (" 3e-4 ", 3e-4), (None, 5e-5)])
+def test_a_learning_rate_of_zero_or_more_is_read(monkeypatch, tmp_path, value, expected):
+    hp_file = tmp_path / "hp.json"
+    hp_file.write_text(json.dumps({} if value is None else {"learningRate": value}))
+    monkeypatch.setenv("TAMARIND_HYPERPARAMETERS", str(hp_file))
+    monkeypatch.delenv("learningRate", raising=False)
+    assert train.settings()["learningRate"] == expected
+
+
+def test_the_schema_advertises_the_enforced_learning_rate_bound():
+    block = json.loads((Path(__file__).resolve().parent.parent / "config.json").read_text())["finetune"]["hyperparameters"]["learningRate"]
+    assert block["min"] == 0
 
 
 # --------------------------------------------------------------------------------------------- reporter and tailer

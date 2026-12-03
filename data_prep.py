@@ -84,6 +84,15 @@ def load_training_data(
                 "Training reads every entry in the file, so each entry's train and valid objects need seq, coor, motif and protein_id."
             )
         check_aligned(key, split, block)
+    # fairseq stops on an empty subset with "The dataset is empty" once the data have loaded (measured on the pinned upstream for an empty
+    # train and for an empty valid set), and without a validation loss there is no checkpoint_best.pt to register. Counted over every key,
+    # as the trainer concatenates them.
+    for split in SPLITS:
+        if not any(block["protein_id"] for _key, name, block in consumed_splits(data) if name == split):
+            raise InputError(
+                f"The training file has no proteins in any '{split}' split. Training needs at least one protein in the 'train' split "
+                "and one in the 'valid' split (the validation loss picks the checkpoint)."
+            )
     if taxonomy is not None:
         check_taxonomy(
             (key for key, _split, block in consumed_splits(data) if block["protein_id"]), protein_task, taxonomy, "The training file key"
@@ -143,6 +152,31 @@ def check_aligned(key: str, split: str, block: dict[str, Any]) -> None:
         raise InputError(
             f"{where} must have the same number of entries in seq, coor, motif and protein_id (one per protein), got {counts}."
         )
+    for index, (seq, coor, protein_id) in enumerate(zip(block["seq"], block["coor"], block["protein_id"])):
+        problem = bad_coordinates(seq, coor)
+        if problem:
+            raise InputError(f"{where}: the coordinates of protein {protein_id!r} (entry {index}) {problem}.")
+
+
+def bad_coordinates(seq: str, coor: str) -> str | None:
+    """Why a `coor` string cannot go with its `seq`, or None. Three finite numbers per residue, comma-separated.
+
+    CoordinateDataset splits the stripped string on commas and reads x, y, z for each triple (indexed_dataset.py:242-247): a count that is
+    not a multiple of 3 is an IndexError, text is a ValueError, and a count that differs from the number of residues (one token per character
+    of the stripped sequence, esm_modules.py:950-961) is a tensor size mismatch against the motif mask (:249-250). All of them stop training
+    at start. `nan` and `inf` parse, and a nan coordinate went through to a run with a different loss (measured), so they are refused too."""
+    values = coor.strip().split(",")
+    residues = len(seq.strip())
+    if len(values) != 3 * residues:
+        return f"has {len(values)} comma-separated values for a sequence of {residues} residues (it needs 3 per residue)"
+    for value in values:
+        try:
+            finite = math.isfinite(float(value))
+        except ValueError:
+            finite = False
+        if not finite:
+            return f"contain {value!r}, which is not a finite number"
+    return None
 
 
 def consumed_splits(data: dict[str, Any]) -> Iterator[tuple[str, str, dict[str, Any]]]:
@@ -195,6 +229,24 @@ def whole_number(name: str, value: Any) -> int:
     if not math.isfinite(number) or number != int(number):
         raise refusal
     return int(number)
+
+
+def non_negative_number(name: str, value: Any) -> float:
+    """`value` as a finite float of 0 or more. A negative, nan, inf, a boolean or text is refused at the start.
+
+    fairseq's own Adam does not check the rate (fairseq/optim/adam.py:110), so a negative peak learning rate does not stop the run: the
+    inverse-square-root schedule keeps its sign (inverse_square_root_schedule.py:63-83), the rate turns negative after the 4,000 warmup
+    updates and the model is trained uphill. A run of 1 update with -0.001 completed with the same numbers as 5e-5 (measured)."""
+    refusal = InputError(f"{name} must be a number of 0 or more, got {value!r}")
+    if isinstance(value, bool):
+        raise refusal
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        raise refusal from None
+    if not (math.isfinite(number) and number >= 0.0):
+        raise refusal
+    return number
 
 
 def parse_motif(motif: str) -> list[int]:

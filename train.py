@@ -46,7 +46,7 @@ OBJECTIVE_METRIC = "val/loss"
 DEFAULTS = {"epochs": 50, "learningRate": 5e-5, "maxUpdate": 300000, "dropout": 0.3}
 CASTS: dict[str, Callable[[Any], Any]] = {
     "epochs": lambda v: data_prep.whole_number("epochs", v),
-    "learningRate": float,
+    "learningRate": lambda v: data_prep.non_negative_number("learningRate", v),
     "maxUpdate": lambda v: data_prep.whole_number("maxUpdate", v),
     "dropout": float,
 }

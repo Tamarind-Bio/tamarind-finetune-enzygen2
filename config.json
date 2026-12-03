@@ -53,6 +53,7 @@
       "learningRate": {
         "type": "float",
         "default": 5e-05,
+        "min": 0,
         "displayName": "Learning rate",
         "description": "Peak learning rate (inverse-square-root schedule after 4,000 warmup updates)"
       },
