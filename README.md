@@ -50,7 +50,7 @@ shorter list stops training and an extra entry shifts the proteins after it onto
 | `epochs` | hyperparameter (int) | 50 | 1 to 200 | Maximum number of epochs. |
 | `learningRate` | hyperparameter (float) | 5e-5 | none | Peak learning rate; inverse-square-root schedule after 4,000 warmup updates from 1e-5. A run of fewer than 4,000 updates never leaves warmup. |
 | `maxUpdate` | hyperparameter (int) | 300000 | none | Stop after this many updates. |
-| `dropout` | hyperparameter (float) | 0.3 | none (use 0 to 1) | Dropout probability. |
+| `dropout` | hyperparameter (float) | 0.3 | none | Passed to fairseq as `--dropout`, which the pinned EnzyGen2 model never applies (the encoder is the pretrained ESM-2 with attention dropout fixed at 0.3, the decoder has none): **it has no effect on training**, any value gives the same run. Kept because the built-in tool has the field. |
 
 Fixed, as in the built-in tool: Adam (0.9, 0.98), gradient clipping 0.0001, 1,024 tokens per batch, 3 decoder layers, 30 nearest neighbours,
 encoder and decoder loss factors 1.0 and 0.01, validation after every epoch with 8 sentences per validation batch.
