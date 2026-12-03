@@ -73,7 +73,7 @@ Live, on one step axis (fairseq's update count):
 | `epoch` | Epoch number. |
 
 fairseq names two of these with spaces ("sequence loss", "coordinate loss"); they are reported with underscores. `loss` is the criterion's
-`loss / sample_size / 8` (the 8 is hard-coded upstream). Per-update lines are thinned after 10,000 points so a series stays under the UI's cap.
+`loss / sample_size / 8` (the 8 is hard-coded upstream). Inner lines are thinned from the most updates the run can take (`maxUpdate`, or `epochs` passes of one update per protein): every line is kept up to 100,000 updates, and a series never holds more than 10,000 inner points plus one per epoch, under the UI's 20,000.
 
 Checkpoints: whenever the validation loss improves, fairseq writes `checkpoint_best.pt` and that file is **moved** (not copied: it can be several
 GB) into a checkpoint directory with `tamarind_sidecar.json`; the best by `val/loss` is registered as the model. Final: `val/loss` at the best step.
@@ -119,7 +119,8 @@ Only what the platform forces or tracking needs:
   of strings of equal length, whose `coor` or `motif` strings do not match their sequences, with no usable training or validation protein, or whose taxonomy key is not in
   upstream's table, is refused at the start naming its key. `ncbiId` at design time is
   checked against the same table.
-  Files that train fine in both tools are accepted in both. A run whose newest best checkpoint could not be recorded now fails instead of registering an older one. A best-checkpoint event whose
+  Files that train fine in both tools are accepted in both. A run whose newest best checkpoint could not be recorded now fails instead of registering an older one. A best-checkpoint event that cannot be written to the event file
+  ends the trainer (non-zero exit) instead of leaving the older checkpoint registered under its stale objective. A best-checkpoint event whose
   validation loss is not a finite number (fairseq writes one for `inf` on its first epoch) is not recorded, so a checkpoint with no usable objective is never registered; if no finite one ever follows, the run fails.
 - **The structure check counts the residues the design reads, and a whole-number setting must be whole.** The built-in tool's submit check counted
   every model of the file and every residue with a C-alpha atom, so a 100-residue NMR ensemble of 20 models was refused as 2,000 residues and a

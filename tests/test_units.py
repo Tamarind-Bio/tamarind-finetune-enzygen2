@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import sys
 import threading
 import time
+import types
 from pathlib import Path
 
 import pytest
@@ -473,14 +475,63 @@ def test_trainer_stats_become_sanitised_series_on_one_step_axis(run_dir):
     assert all(" " not in k for line in lines for k in line)
 
 
-def test_a_long_run_stays_under_the_series_cap(run_dir, monkeypatch):
-    monkeypatch.setattr(train, "THIN_AFTER", 100)
-    monkeypatch.setattr(train, "THIN_EVERY", 10)
-    reporter = train.Reporter(events_file=run_dir / "e.jsonl", sidecar={})
+def test_the_reporter_keeps_the_inner_lines_its_stride_picks(run_dir):
+    reporter = train.Reporter(events_file=run_dir / "e.jsonl", sidecar={}, stride=tm_track.Stride(total_steps=300, max_points=100))
     for i in range(1, 301):
         reporter.handle(inner(i * 10))
     points = [m for m in metrics_lines(run_dir) if "train/loss" in m]
-    assert len(points) == 100 + 20  # the first 100, then every 10th of the other 200
+    assert len(points) == 100 and [p["step"] for p in points][:3] == [30, 60, 90]  # every 3rd of the 300
+    default = train.Reporter(events_file=run_dir / "e2.jsonl", sidecar={})  # no stride given: every line
+    assert all(default.stride(i) for i in range(1, 50))
+
+
+@pytest.mark.parametrize(
+    "max_update, epochs, train_proteins, every",
+    [
+        (300000, 50, 1000, 1),  # at most 50 passes of 1,000 updates = 50,000 updates = 5,000 lines: all kept
+        (300000, 50, 2000, 1),  # 100,000 updates = 10,000 lines: still all
+        (300000, 50, 6000, 3),  # bounded by maxUpdate: 30,000 lines
+        (2_000_000, 200, 1_000_000, 20),  # the case that went over 20,000 points with the old fixed thinning
+        (10_000_000, 200, 10**9, 100),
+        (1, 1, 0, 1),
+    ],
+)
+def test_the_series_stride_keeps_every_series_under_the_cap_however_long_the_run_may_go(max_update, epochs, train_proteins, every):
+    stride = train.series_stride(max_update, epochs, train_proteins)
+    assert stride.every == every
+    lines = -(-min(max_update, epochs * max(1, train_proteins)) // train.LOG_INTERVAL)  # the most inner lines the run can print
+    kept = sum(1 for i in range(1, lines + 1) if stride(i))
+    assert kept <= train.MAX_SERIES_POINTS and kept + epochs <= 20000  # the UI cap, with the epoch-end points added
+
+
+def test_main_gives_the_reporter_a_stride_from_the_update_bound(tmp_path, monkeypatch, run_dir):
+    """6 training proteins x 200 epochs bound the run at 1,200 updates; with a series of 3 points allowed the stride is 40 lines."""
+    (tmp_path / "data").mkdir()
+    (tmp_path / "data" / "ncbi2id.json").write_text(json.dumps(TABLE))
+    hp_file = tmp_path / "hp.json"
+    hp_file.write_text(json.dumps({"epochs": 200}))
+    monkeypatch.setenv("TAMARIND_HYPERPARAMETERS", str(hp_file))
+    monkeypatch.setenv("dataFile", str(write_training_json(tmp_path / "t.json")))
+    monkeypatch.setenv("proteinTask", TAXON)
+    monkeypatch.setattr(train, "ENZYGEN2_DIR", tmp_path)
+    monkeypatch.setattr(train, "FROM_SCRATCH", True)
+    monkeypatch.setattr(train, "MAX_SERIES_POINTS", 3)
+    seen = {}
+
+    class FakeReporter:
+        def __init__(self, **kwargs):
+            seen.update(kwargs)
+
+        def handle(self, event):
+            pass
+
+        def finish(self):
+            pass
+
+    monkeypatch.setattr(train, "Reporter", FakeReporter)
+    monkeypatch.setattr(train.subprocess, "run", lambda *a, **k: types.SimpleNamespace(returncode=0))
+    train.main()
+    assert seen["stride"].every == 40  # ceil(1200 updates / 10) = 120 lines, 3 points
 
 
 def test_a_new_best_checkpoint_is_moved_recorded_and_acknowledged(run_dir, tmp_path):
@@ -562,6 +613,59 @@ def test_a_best_event_without_a_finite_validation_loss_is_not_recorded_and_a_lat
     ckpts = [json.loads(line) for line in (run_dir / "checkpoints.jsonl").read_text().splitlines()]
     assert [(c["step"], c["metrics"]["val/loss"]) for c in ckpts] == [(200, 0.7)]
     assert reporter.failed is None
+
+
+@pytest.fixture
+def hooked(tmp_path, monkeypatch):
+    """enzygen2_hooks.install() applied to a stand-in `fairseq` (its real one needs the Python 3.9 environment): the stand-in saver writes
+    checkpoint_best.pt, as fairseq does for a new best."""
+    import enzygen2_hooks as hooks
+
+    save_dir = tmp_path / "save"
+    save_dir.mkdir()
+    checkpoint_utils = types.ModuleType("fairseq.checkpoint_utils")
+
+    def original_save(cfg, trainer, epoch_itr, val_loss, *args, **kwargs):
+        (Path(cfg.save_dir) / "checkpoint_best.pt").write_bytes(b"best")
+
+    checkpoint_utils.save_checkpoint = original_save
+    progress_bar = types.ModuleType("fairseq.logging.progress_bar")
+    progress_bar.progress_bar = lambda *a, **k: types.SimpleNamespace(log=lambda *a, **k: None, print=lambda *a, **k: None)
+    logging_module = types.ModuleType("fairseq.logging")
+    logging_module.progress_bar = progress_bar
+    fairseq = types.ModuleType("fairseq")
+    fairseq.checkpoint_utils, fairseq.logging = checkpoint_utils, logging_module
+    for name, module in (("fairseq", fairseq), ("fairseq.checkpoint_utils", checkpoint_utils), ("fairseq.logging", logging_module),
+                         ("fairseq.logging.progress_bar", progress_bar)):
+        monkeypatch.setitem(sys.modules, name, module)
+    monkeypatch.setattr(hooks, "_seq", 0)
+    monkeypatch.setattr(hooks, "ACK_TIMEOUT", 5.0)
+    hooks.install()
+    cfg = types.SimpleNamespace(save_dir=str(save_dir))
+    trainer = types.SimpleNamespace(get_num_updates=lambda: 7)
+    epoch_itr = types.SimpleNamespace(epoch=1)
+    return types.SimpleNamespace(hooks=hooks, save=lambda loss=0.5: checkpoint_utils.save_checkpoint(cfg, trainer, epoch_itr, loss), save_dir=save_dir)
+
+
+def test_a_best_event_that_cannot_be_written_ends_the_run(hooked, tmp_path, monkeypatch):
+    """Reported only, the saver would wait out the acknowledgement timeout for an event that was never written and carry on, and the run
+    would end successfully with the earlier checkpoint registered under its stale objective."""
+    events = tmp_path / "events.jsonl"
+    monkeypatch.setattr(hooked.hooks, "EVENTS_FILE", str(events))
+    Path(str(events) + ".ack").write_text("1")
+    hooked.save()  # a writable file: the event is written, the acknowledgement is there, the saver returns
+    assert [json.loads(line)["kind"] for line in events.read_text().splitlines()] == ["best"]
+    monkeypatch.setattr(hooked.hooks, "EVENTS_FILE", str(tmp_path / "missing-dir" / "events.jsonl"))
+    started = time.time()
+    with pytest.raises(OSError):
+        hooked.save(0.4)
+    assert time.time() - started < 3  # it did not wait for an acknowledgement
+
+
+def test_a_stats_event_that_cannot_be_written_is_only_reported(hooked, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(hooked.hooks, "EVENTS_FILE", str(tmp_path / "missing-dir" / "events.jsonl"))
+    assert hooked.hooks.emit({"kind": "log"}) == 1  # observing a training line never ends the run
+    assert "could not write an event" in capsys.readouterr().err
 
 
 def test_finish_refuses_a_run_that_never_wrote_a_checkpoint(run_dir):

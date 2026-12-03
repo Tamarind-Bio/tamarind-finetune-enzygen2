@@ -13,7 +13,8 @@ What it observes, without changing any upstream file:
   first and then call the original, so the usual stderr log lines are unchanged.
 - `fairseq.checkpoint_utils.save_checkpoint` is wrapped. After it returns, if `checkpoint_best.pt` was (re)written, a `best` event is
   emitted and the process WAITS (up to ENZYGEN2_ACK_TIMEOUT seconds) until train.py acknowledges it, because train.py moves that file
-  into a `tm.checkpoint` directory and the next improvement must not overwrite it first.
+  into a `tm.checkpoint` directory and the next improvement must not overwrite it first. If that event cannot be written the process
+  raises (ends non-zero) rather than carry on with a model train.py was never told about.
 
 For tests only, ENZYGEN2_PRELOAD may name a Python file that is run before the script (the CPU smoke uses it to point two hard-coded
 `torch.device("cuda")` module variables of the upstream model code at the CPU).
@@ -51,8 +52,13 @@ def _plain(value):
         return str(value)
 
 
-def emit(event):
-    """Append one event line; returns its sequence number. Never raises: observing must not end a training run."""
+def emit(event, required=False):
+    """Append one event line; returns its sequence number.
+
+    A stats event that cannot be written is only reported: observing must not end a training run. A `required` event (a new best
+    checkpoint) raises instead. If it were only reported, train.py would never hear that fairseq found a better model, the wrapper would wait
+    out the acknowledgement timeout for an event that does not exist, and the run would end "successfully" with the older checkpoint
+    registered under its stale objective."""
     global _seq
     _seq += 1
     if EVENTS_FILE:
@@ -61,6 +67,8 @@ def emit(event):
                 handle.write(json.dumps({"seq": _seq, **event}, default=str) + "\n")
         except OSError as exc:
             print(f"[enzygen2_hooks] could not write an event: {exc}", file=sys.stderr, flush=True)
+            if required:
+                raise
     return _seq
 
 
@@ -127,7 +135,8 @@ def install():
                     "updates": trainer.get_num_updates(),
                     "val_loss": None if val_loss is None else _plain(val_loss),
                     "path": path,
-                }
+                },
+                required=True,
             )
             _wait_for_ack(seq)
         return result

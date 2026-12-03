@@ -55,10 +55,22 @@ CASTS: dict[str, Callable[[Any], Any]] = {
 # The stats worth a curve. fairseq also prints sample size, wps, ups, wpb, bsz, wall, train_wall and more.
 TRAIN_STATS = ("loss", "sequence loss", "coordinate loss", "lr", "gnorm", "clip")
 VALID_STATS = ("loss", "sequence loss", "coordinate loss", "best_loss")
-# The UI keeps 20,000 points per series. A line every 10 updates reaches that at 200,000 updates, so after this many points
-# only every 10th line is kept (a run of 1,000,000 updates then stays near 19,000).
-THIN_AFTER = 10000
-THIN_EVERY = 10
+# fairseq prints one `train_inner` line per LOG_INTERVAL updates, and a metric series may hold 20,000 points in the UI (and the worker reads at
+# most finetune_contract.MAX_LOG_BYTES = 50 MiB of metrics.jsonl, about 285,000 lines of ~185 bytes, tamarind-utils 902329d6f:
+# finetune_contract.py:354). The stride below keeps each series at MAX_SERIES_POINTS inner points however long the run is allowed to go; the
+# `train` and `valid` lines add at most one point per epoch (200).
+LOG_INTERVAL = 10
+MAX_SERIES_POINTS = 10000
+
+
+def series_stride(max_update: int, epochs: int, train_proteins: int) -> tm_track.Stride:
+    """Keep every Nth inner line, N from the most updates the run can take: `maxUpdate`, or `epochs` passes of one update per protein
+    (a batch holds at least one protein, so no pass takes more updates than the training set has proteins).
+
+    A run of up to MAX_SERIES_POINTS * LOG_INTERVAL = 100,000 updates keeps every line. The earlier fixed rule (every line for the first
+    10,000, then every 10th) went past 20,000 points once a run could pass about 1.1 million updates, and `maxUpdate` has no upper bound."""
+    updates = max(1, min(int(max_update), int(epochs) * max(1, int(train_proteins))))
+    return tm_track.Stride(total_steps=math.ceil(updates / LOG_INTERVAL), max_points=MAX_SERIES_POINTS)
 
 
 def settings() -> dict[str, Any]:
@@ -108,7 +120,7 @@ def finetune_command(data_path: Path, protein_task: str, save_dir: Path, hp: dic
         "--clip-norm", "0.0001",
         "--ddp-backend", "legacy_ddp",
         "--log-format", "simple",
-        "--log-interval", "10",
+        "--log-interval", str(LOG_INTERVAL),
         "--max-tokens", "1024",
         "--update-freq", "1",
         "--max-update", str(hp["maxUpdate"]),
@@ -196,7 +208,7 @@ class Reporter:
     produced a new checkpoint_best.pt. That file is MOVED into a `tm.checkpoint` directory (no copy: it can be several GB) with the
     sidecar, and only then is the trainer let go on."""
 
-    def __init__(self, *, events_file: Path, sidecar: dict[str, Any]) -> None:
+    def __init__(self, *, events_file: Path, sidecar: dict[str, Any], stride: Callable[[int], bool] | None = None) -> None:
         self.ack_file = Path(str(events_file) + ".ack")
         self.sidecar = dict(sidecar)
         self.best = tm_track.Best(OBJECTIVE_METRIC, mode="min")
@@ -204,6 +216,7 @@ class Reporter:
         self.saved = False
         self.skipped = 0  # best-checkpoint events whose validation loss was not a finite number: not recorded
         self.failed: BaseException | None = None  # the first best checkpoint that could not be recorded; finish() fails the run on it
+        self.stride = stride or tm_track.Stride()  # called with the count of inner lines seen; True keeps this one
         self.logged_inner = 0
         self.last_valid: dict[str, float] = {}
 
@@ -231,7 +244,7 @@ class Reporter:
             return
         if tag == "train_inner":
             self.logged_inner += 1
-            if self.logged_inner > THIN_AFTER and self.logged_inner % THIN_EVERY:
+            if not self.stride(self.logged_inner):
                 return
             tm_track.log(select(stats, TRAIN_STATS), step=step, prefix="train/")
         elif tag == "train":
@@ -299,7 +312,8 @@ def main() -> None:
     data = data_prep.load_training_data(data_file, protein_task, taxonomy)
     tm_track.log_dataset_safe(data_prep.dataset_rows(data, "train"), "train", name="train")
     tm_track.log_dataset_safe(data_prep.dataset_rows(data, "valid"), "validation", name="valid")
-    for split, (total, too_long) in data_prep.protein_counts(data).items():
+    counts = data_prep.protein_counts(data)
+    for split, (total, too_long) in counts.items():
         if too_long:
             print(
                 f"[enzygen2] NOTE: {too_long} of {total} proteins in the '{split}' split have more than {data_prep.MAX_RESIDUES} residues; "
@@ -307,6 +321,7 @@ def main() -> None:
                 file=sys.stderr, flush=True,
             )  # fmt: skip
     del data
+    train_proteins = counts["train"][0] - counts["train"][1]  # the ones fairseq will not skip
 
     if not FROM_SCRATCH and not PRETRAINED_CHECKPOINT.is_file():
         raise FileNotFoundError(f"the pretrained EnzyGen2 checkpoint is not in this image: {PRETRAINED_CHECKPOINT}")
@@ -321,6 +336,7 @@ def main() -> None:
 
     reporter = Reporter(
         events_file=events_file,
+        stride=series_stride(hp["maxUpdate"], hp["epochs"], train_proteins),
         sidecar={
             "tool": "enzygen2-finetune",
             "upstream": UPSTREAM,
