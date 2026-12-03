@@ -71,7 +71,34 @@ def load_training_data(path: str | os.PathLike[str], protein_task: str) -> dict[
                 f"The '{split}' split of taxonomy entry '{key}' is missing required field(s): {', '.join(repr(k) for k in missing)}.\n"
                 "Training reads every entry in the file, so each entry's train and valid objects need seq, coor, motif and protein_id."
             )
+        check_aligned(key, split, block)
     return data
+
+
+def check_aligned(key: str, split: str, block: dict[str, Any]) -> None:
+    """The fields the trainer reads are lists of strings with one entry per protein, the same number in each.
+
+    Upstream's loaders `lines.extend(data[key][split][field])` and `.strip()` each entry (fairseq/data/indexed_dataset.py: seq :149 and :156,
+    coor :235 and :242, motif :320 and :328, protein_id :413 and :420; the taxonomy labels take `len(protein_id)` per key, :493). A null or
+    a number therefore stops the run while it reads, and a string is read as one entry per character. The datasets are then paired by
+    position, with the length taken from `seq` (ncbi_protein_finetune_dataset.py:292-312): a field with fewer entries than `seq` is an
+    IndexError when an example is fetched, `coor` with more is one at read (:249), and an extra entry in any field shifts every protein after
+    it in the next key's block, so ids, taxonomy labels and motifs sit on the wrong sequence. The built-in tool checked only that the fields exist."""
+    where = f"The '{split}' split of taxonomy entry '{key}'"
+    lengths = {}
+    for field in CONSUMED_FIELDS:
+        value = block[field]
+        if not isinstance(value, list):
+            raise InputError(f"{where} must hold '{field}' as a list with one entry per protein, got {type(value).__name__}.")
+        wrong = next((i for i, item in enumerate(value) if not isinstance(item, str)), None)
+        if wrong is not None:
+            raise InputError(f"{where} must hold '{field}' as a list of strings, but entry {wrong} is a {type(value[wrong]).__name__}.")
+        lengths[field] = len(value)
+    if len(set(lengths.values())) != 1:
+        counts = ", ".join(f"{field} {count}" for field, count in lengths.items())
+        raise InputError(
+            f"{where} must have the same number of entries in seq, coor, motif and protein_id (one per protein), got {counts}."
+        )
 
 
 def consumed_splits(data: dict[str, Any]) -> Iterator[tuple[str, str, dict[str, Any]]]:
@@ -130,14 +157,18 @@ def parse_motif(motif: str) -> list[int]:
     """The motif as PDB residue numbers. Comma-separated integers only (a range such as 14-18 is refused, as at submit)."""
     if not motif or not str(motif).strip():
         raise InputError("Missing required field 'motif'. Please select functionally important residue positions.")
+    refusal = InputError(
+        f"Invalid motif format: '{motif}'\n"
+        "Motif must be comma-separated residue numbers.\n"
+        "Examples: '6,8,14,15,16,17,18,23' or '30,31,32,33'"
+    )
     try:
-        return [int(frag.strip()) for frag in str(motif).split(",") if frag.strip()]
+        numbers = [int(frag.strip()) for frag in str(motif).split(",") if frag.strip()]
     except ValueError:
-        raise InputError(
-            f"Invalid motif format: '{motif}'\n"
-            "Motif must be comma-separated residue numbers.\n"
-            "Examples: '6,8,14,15,16,17,18,23' or '30,31,32,33'"
-        ) from None
+        raise refusal from None
+    if not numbers:  # only separators (",", ", ,"): the built-in's int("") refused these at submit (get_inputs.py:40112-40114)
+        raise refusal
+    return numbers
 
 
 def check_structure(path: str | os.PathLike[str], chain: str) -> int:

@@ -35,7 +35,9 @@ it is used after every epoch and to choose the checkpoint.
 Every key in the file is used for training (the file may hold several taxonomy ids). `proteinTask` names the key to finetune for; it must
 be a key of upstream's taxonomy table (the NCBI id of a species in it, such as `562` for E. coli). The `proteinTask` key must have both
 splits and all five lists; any other key that has a `train` or `valid` object needs `seq`, `coor`, `motif` and `protein_id` in it (those are
-what the trainer reads), and the run is refused up front, naming the key, if one is missing.
+what the trainer reads), and the run is refused up front, naming the key, if one is missing. In every `train` and `valid` object, `seq`, `coor`,
+`motif` and `protein_id` must be lists of strings with the same number of entries (one per protein): upstream pairs them by position, so a
+shorter list stops training and an extra entry shifts the proteins after it onto the wrong ids and labels. (`pdb` is never read, so it is not checked.)
 
 ## Settings
 
@@ -79,7 +81,7 @@ its own built-in tool.
 |---|---|---|
 | `pdbFile` (`.pdb`) | required | Template structure. |
 | `chain` | `A` | Chain to design from; at most 1,024 amino-acid residues (the first model of the file is the one used). |
-| `motif` | required | PDB residue numbers on that chain to keep, comma-separated (`6,8,14,15`). No ranges. |
+| `motif` | required | PDB residue numbers on that chain to keep, comma-separated (`6,8,14,15`). No ranges; at least one number. |
 | `ncbiId` | blank | NCBI taxonomy id to condition on. Blank uses the id the model was finetuned with (stored in the model's sidecar). |
 | `numDesigns` | 1 | Number of designs, decoded one after another. A whole number: `2` and `2.0` are read as 2, `1.9` is refused. |
 | `decodingStrategy` | `top-p` | `greedy`, `top-k` or `top-p`. |
@@ -105,7 +107,8 @@ Only what the platform forces or tracking needs:
 - **The best checkpoint is recorded with `tm.checkpoint`**, by moving `checkpoint_best.pt` into the checkpoint directory. The trainer waits until
   the move is done before it can overwrite the file. The registered model is that same `checkpoint_best.pt` the built-in tool uploaded, plus a sidecar.
 - **Every taxonomy key is checked up front.** The built-in tool checked only the `proteinTask` key and let a malformed block under another key fail
-  inside training; here a train or valid object that is not an object, or lacks `seq`, `coor`, `motif` or `protein_id`, is refused at the start naming its key.
+  inside training; here a train or valid object that is not an object, lacks `seq`, `coor`, `motif` or `protein_id`, or holds them as anything but lists
+  of strings of equal length, is refused at the start naming its key.
   Files that train fine in both tools are accepted in both. A run whose newest best checkpoint could not be recorded now fails instead of registering an older one.
 - **The structure check counts the residues the design reads, and a whole-number setting must be whole.** The built-in tool's submit check counted
   every model of the file and every residue with a C-alpha atom, so a 100-residue NMR ensemble of 20 models was refused as 2,000 residues and a

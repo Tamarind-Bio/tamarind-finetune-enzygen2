@@ -50,6 +50,16 @@ def test_dataset_rows_cover_every_key_in_the_file(tmp_path):
         (lambda d: d.__setitem__("9606", "train data"), TAXON, "'train' split of taxonomy entry '9606' must be an object"),
         (lambda d: d.__setitem__("9606", 5), TAXON, "taxonomy entry '9606' must be an object.*got int"),
         (lambda d: d.__setitem__("9606", None), TAXON, "taxonomy entry '9606' must be an object.*got NoneType"),
+        # the loaders extend a list with each field and pair the datasets by position: a field that is not a list of strings, or that has
+        # a different number of entries from `seq`, stops training or puts ids, labels and motifs on the wrong protein
+        (lambda d: d[TAXON]["train"].__setitem__("protein_id", None), TAXON, "'train' split of taxonomy entry '562' must hold 'protein_id' as a list.*got NoneType"),
+        (lambda d: d[TAXON]["valid"].__setitem__("protein_id", "va_0"), TAXON, "'valid' split of taxonomy entry '562' must hold 'protein_id' as a list.*got str"),
+        (lambda d: d[TAXON]["train"]["motif"].__setitem__(0, 5), TAXON, "'motif' as a list of strings, but entry 0 is a int"),
+        (lambda d: d[TAXON]["valid"]["coor"].pop(), TAXON, "same number of entries in seq, coor, motif and protein_id.*seq 3, coor 2, motif 3, protein_id 3"),
+        (lambda d: d[TAXON]["train"]["protein_id"].append("extra"), TAXON, "same number of entries.*seq 6, coor 6, motif 6, protein_id 7"),
+        (lambda d: d[TAXON]["train"]["motif"].pop(), TAXON, "same number of entries.*seq 6, coor 6, motif 5, protein_id 6"),
+        (lambda d: d.__setitem__("9606", {"train": {**d[TAXON]["train"], "seq": d[TAXON]["train"]["seq"][:-1]}}), TAXON,
+         "'train' split of taxonomy entry '9606' must have the same number of entries.*seq 5, coor 6"),
     ],
 )
 def test_training_json_refusals(tmp_path, mutate, task, message):
@@ -71,6 +81,14 @@ def test_other_keys_the_trainer_skips_are_still_accepted(tmp_path):
     path.write_text(json.dumps(data))
     loaded = data_prep.load_training_data(path, TAXON)
     assert len(data_prep.dataset_rows(loaded, "train")) == 12 and len(data_prep.dataset_rows(loaded, "valid")) == 3
+
+
+def test_the_pdb_list_is_not_checked_because_upstream_never_reads_it(tmp_path):
+    path = write_training_json(tmp_path / "a.json")
+    data = json.loads(path.read_text())
+    data[TAXON]["train"]["pdb"], data[TAXON]["valid"]["pdb"] = [], "anything"
+    path.write_text(json.dumps(data))
+    assert len(data_prep.dataset_rows(data_prep.load_training_data(path, TAXON), "train")) == 6
 
 
 def test_training_json_that_is_not_json(tmp_path):
@@ -99,7 +117,7 @@ def test_motif_is_comma_separated_integers(motif, expected):
     assert data_prep.parse_motif(motif) == expected
 
 
-@pytest.mark.parametrize("motif", ["", "  ", "6,x", "14-18", "1.5"])
+@pytest.mark.parametrize("motif", ["", "  ", "6,x", "14-18", "1.5", ",", ", ,", " , , "])
 def test_bad_motifs(motif):
     with pytest.raises(data_prep.InputError):
         data_prep.parse_motif(motif)
@@ -395,6 +413,9 @@ def test_a_blank_taxonomy_id_falls_back_to_the_models_sidecar(tmp_path, monkeypa
 @pytest.mark.parametrize(
     "settings, message",
     [
+        # a motif of only separators parsed to nothing and reached enzygen2_utils.expand_motif as int("")
+        ({"motif": ","}, "Invalid motif format: ','"),
+        ({"motif": " , ,"}, "Invalid motif format"),
         ({"numDesigns": 0}, "numDesigns must be at least 1"),
         ({"numDesigns": "x"}, "numDesigns must be a whole number"),
         ({"numDesigns": 1.9}, "numDesigns must be a whole number, got 1.9"),
