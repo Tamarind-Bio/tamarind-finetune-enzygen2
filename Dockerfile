@@ -78,6 +78,16 @@ RUN mkdir -p /opt/EnzyGen2/data \
     && wget -q -O /opt/EnzyGen2/data/ncbi2id.json "https://zenodo.org/records/19264491/files/ncbi2id.json?download=1" \
     && echo "76c9b2d78b168893268dd25b4e3742db  /opt/EnzyGen2/data/ncbi2id.json" | md5sum -c -
 
+# Pin omegaconf and hydra-core for fairseq. `setup.py develop` above does NOT make them win: it adds omegaconf 2.1.1 / hydra-core 1.1.1 as eggs
+# on easy-install.pth, but the environment file's pip section has already put omegaconf 2.3.0 / hydra-core 1.3.1 into site-packages,
+# which shadow the eggs (the build log ends with "fairseq 1.0.0a0 requires omegaconf==2.1.1, but you have omegaconf 2.3.0"), and the
+# first staging run died in fairseq with "module 'omegaconf._utils' has no attribute 'is_primitive_type'" (job ft-sweep-enzygen2-1).
+# The CI smoke job installs exactly these two pins. The check fails the build, not the run, if they are not what Python imports.
+RUN /opt/miniconda3/envs/enzygen2/bin/python -m pip install --no-cache-dir omegaconf==2.1.1 hydra-core==1.1.1 \
+    && /opt/miniconda3/envs/enzygen2/bin/python -c "import omegaconf, hydra; from omegaconf import _utils; \
+assert omegaconf.__version__ == '2.1.1' and hasattr(_utils, 'is_primitive_type'), omegaconf.__version__; \
+print('omegaconf', omegaconf.__version__, 'hydra', hydra.__version__)"
+
 ENV ENZYGEN2_DIR=/opt/EnzyGen2 \
     ENZYGEN2_PYTHON=/opt/miniconda3/envs/enzygen2/bin/python \
     PYTHONUNBUFFERED=1
