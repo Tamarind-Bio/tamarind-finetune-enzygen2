@@ -282,7 +282,9 @@ def main() -> None:
     data_file = os.environ.get("dataFile")
     if not data_file or not Path(data_file).is_file():
         raise FileNotFoundError(f"training data not found (dataFile={data_file!r})")
-    data = data_prep.load_training_data(data_file, protein_task)
+    # upstream reads data/ncbi2id.json from its own directory (the cwd of the run); a taxonomy key that is not in it is a KeyError mid-start
+    taxonomy = data_prep.load_taxonomy_table(ENZYGEN2_DIR / "data" / "ncbi2id.json")
+    data = data_prep.load_training_data(data_file, protein_task, taxonomy)
     tm_track.log_dataset_safe(data_prep.dataset_rows(data, "train"), "train", name="train")
     tm_track.log_dataset_safe(data_prep.dataset_rows(data, "valid"), "validation", name="valid")
     del data

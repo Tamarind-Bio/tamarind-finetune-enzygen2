@@ -128,7 +128,7 @@
           "default": "A",
           "required": false,
           "displayName": "Chain",
-          "descr": "Chain of the template to design from. At most 1,024 residues."
+          "descr": "Chain of the template to design from. At most 1,022 residues (EnzyGen2 reads 1,024 positions including a start and an end token)."
         },
         {
           "name": "motif",

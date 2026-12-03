@@ -4,7 +4,7 @@ Ported, not redesigned. Sources (tamarind-utils @ 902329d6fde8543587ff656785029a
 - `enzygen2_finetune` (lines 40293-40340): the training JSON must hold the protein task key with `train` and `valid` splits, each an
   object with `seq`, `coor`, `motif`, `protein_id`, `pdb`.
 - `_enzygen2_validate_and_download_structure` (lines 40097-40151): a non-empty comma-separated integer motif, a taxonomy id, and a
-  chain with at least one C-alpha residue and at most 1,024.
+  chain with at least one C-alpha residue and (built-in: at most 1,024; here 1,022, see MAX_RESIDUES).
 """
 
 from __future__ import annotations
@@ -12,7 +12,7 @@ from __future__ import annotations
 import json
 import math
 import os
-from collections.abc import Iterator
+from collections.abc import Collection, Iterable, Iterator
 from typing import Any
 
 REQUIRED_FIELDS = ("seq", "coor", "motif", "protein_id", "pdb")
@@ -21,15 +21,27 @@ REQUIRED_FIELDS = ("seq", "coor", "motif", "protein_id", "pdb")
 # ProteinPDBDataset :411-413, NCBITaxonomyDataset :491-493). The `pdb` list is never read from the file (:399, :404, :406 are comments).
 CONSUMED_FIELDS = ("seq", "coor", "motif", "protein_id")
 SPLITS = ("train", "valid")
-MAX_RESIDUES = 1024
+# fairseq adds a start and an end token to the sequence, and the task's position limit is 1,024 (max_source_positions and max_target_positions,
+# geometric_protein_design.py:140-145), so a chain of 1,023 or 1,024 residues is dropped as too long by generate.py's
+# --skip-invalid-size-inputs-valid-test and the run dies in fairseq's batch iterator (measured on the pinned upstream: 1,022 residues
+# designs, 1,023 fails). The built-in's submit check said 1,024 (get_inputs.py:40143) and so reached the same failure.
+MAX_RESIDUES = 1022
+# When `proteinTask` is one of these four, upstream reads every taxonomy key that is not in data/ncbi2id.json as the id on the right
+# (fairseq/data/indexed_dataset.py:502-511, finetuning stage: the test is on the task name, not on the key). Any other key that is missing
+# from the table is a bare KeyError at :511.
+TAXONOMY_FALLBACKS = {"61444": "818", "18421": "562", "20245": "99287", "Thiopurine_S_methyltransferas": "9606"}
 
 
 class InputError(ValueError):
     """The user's file or settings cannot be used. The message is shown to them."""
 
 
-def load_training_data(path: str | os.PathLike[str], protein_task: str) -> dict[str, Any]:
-    """Read and check the training JSON the way the built-in tool does at submit. Returns the parsed document."""
+def load_training_data(
+    path: str | os.PathLike[str], protein_task: str, taxonomy: Collection[str] | None = None
+) -> dict[str, Any]:
+    """Read and check the training JSON the way the built-in tool does at submit. Returns the parsed document.
+
+    `taxonomy` is the keys of upstream's data/ncbi2id.json (`load_taxonomy_table`); when given, every key that has rows is checked against it."""
     if not protein_task or not str(protein_task).strip():
         raise InputError(
             "Missing required field 'proteinTask'. Please specify the key in your JSON file that identifies the enzyme family."
@@ -72,7 +84,39 @@ def load_training_data(path: str | os.PathLike[str], protein_task: str) -> dict[
                 "Training reads every entry in the file, so each entry's train and valid objects need seq, coor, motif and protein_id."
             )
         check_aligned(key, split, block)
+    if taxonomy is not None:
+        check_taxonomy(
+            (key for key, _split, block in consumed_splits(data) if block["protein_id"]), protein_task, taxonomy, "The training file key"
+        )
     return data
+
+
+def load_taxonomy_table(path: str | os.PathLike[str]) -> dict[str, Any] | None:
+    """Upstream's taxonomy table (NCBI id -> embedding index), or None when the file is not there (the image bakes it; a local run may not)."""
+    try:
+        with open(path) as handle:
+            table = json.load(handle)
+    except (OSError, json.JSONDecodeError):
+        return None
+    return table if isinstance(table, dict) else None
+
+
+def check_taxonomy(keys: Iterable[str], protein_task: str, taxonomy: Collection[str], label: str) -> None:
+    """Every taxonomy key upstream will look up must be in its table, unless `protein_task` is one of the four it special-cases.
+
+    Upstream's NCBITaxonomyDataset does `self.ncbi2id[key]` for the key of each protein row (indexed_dataset.py:493-511), so a key absent
+    from data/ncbi2id.json stops dataset construction with a KeyError, after the model and the data have loaded. Keys with no rows are
+    never looked up. The built-in tool did not check (get_inputs.py:40293-40340)."""
+    fallback = TAXONOMY_FALLBACKS.get(protein_task)
+    for key in dict.fromkeys(keys):
+        if key in taxonomy:
+            continue
+        if fallback is not None and fallback in taxonomy:
+            continue
+        raise InputError(
+            f"{label} '{key}' is not in EnzyGen2's taxonomy table (data/ncbi2id.json), so the run would stop with a KeyError.\n"
+            "Use the NCBI taxonomy id of a species in that table, for example 562 for E. coli or 9606 for human."
+        )
 
 
 def check_aligned(key: str, split: str, block: dict[str, Any]) -> None:
@@ -172,7 +216,7 @@ def parse_motif(motif: str) -> list[int]:
 
 
 def check_structure(path: str | os.PathLike[str], chain: str) -> int:
-    """The chain must exist with at least one C-alpha residue and at most 1,024. Returns the residue count.
+    """The chain must exist with at least one C-alpha residue and at most MAX_RESIDUES (1,022). Returns the residue count.
 
     The count is the number of residues the design reads: the amino-acid C-alpha residues of the chain in the FIRST model
     (`enzygen2_utils.extract_ca_from_structure`, which also builds the sequence and coordinates). The built-in's submit check counted every
@@ -199,6 +243,7 @@ def check_structure(path: str | os.PathLike[str], chain: str) -> int:
     if count > MAX_RESIDUES:
         raise InputError(
             f"Protein has {count} residues in chain {chain}, which exceeds the maximum of {MAX_RESIDUES}.\n"
-            "EnzyGen2 supports proteins up to 1024 residues (trained primarily on 200-600 residue proteins)."
+            "EnzyGen2 reads at most 1,024 positions per protein including a start and an end token, so a template can have at most "
+            f"{MAX_RESIDUES} residues (trained primarily on 200-600 residue proteins)."
         )
     return count

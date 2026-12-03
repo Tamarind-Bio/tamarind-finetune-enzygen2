@@ -33,7 +33,9 @@ it is used after every epoch and to choose the checkpoint.
 ```
 
 Every key in the file is used for training (the file may hold several taxonomy ids). `proteinTask` names the key to finetune for; it must
-be a key of upstream's taxonomy table (the NCBI id of a species in it, such as `562` for E. coli). The `proteinTask` key must have both
+be a key of upstream's taxonomy table (the NCBI id of a species in it, such as `562` for E. coli), and so must every other key that has proteins:
+the run is refused at the start, naming the key, instead of stopping with a `KeyError` once the data loads. (Upstream's four special tasks
+`61444`, `18421`, `20245` and `Thiopurine_S_methyltransferas` read any key missing from the table as a fixed species, so they are not refused.) The `proteinTask` key must have both
 splits and all five lists; any other key that has a `train` or `valid` object needs `seq`, `coor`, `motif` and `protein_id` in it (those are
 what the trainer reads), and the run is refused up front, naming the key, if one is missing. In every `train` and `valid` object, `seq`, `coor`,
 `motif` and `protein_id` must be lists of strings with the same number of entries (one per protein): upstream pairs them by position, so a
@@ -80,7 +82,7 @@ its own built-in tool.
 | Input | Default | Meaning |
 |---|---|---|
 | `pdbFile` (`.pdb`) | required | Template structure. |
-| `chain` | `A` | Chain to design from; at most 1,024 amino-acid residues (the first model of the file is the one used). |
+| `chain` | `A` | Chain to design from; at most 1,022 amino-acid residues (the first model of the file is the one used). |
 | `motif` | required | PDB residue numbers on that chain to keep, comma-separated (`6,8,14,15`). No ranges; at least one number. |
 | `ncbiId` | blank | NCBI taxonomy id to condition on. Blank uses the id the model was finetuned with (stored in the model's sidecar). |
 | `numDesigns` | 1 | Number of designs, decoded one after another. A whole number: `2` and `2.0` are read as 2, `1.9` is refused. |
@@ -108,12 +110,14 @@ Only what the platform forces or tracking needs:
   the move is done before it can overwrite the file. The registered model is that same `checkpoint_best.pt` the built-in tool uploaded, plus a sidecar.
 - **Every taxonomy key is checked up front.** The built-in tool checked only the `proteinTask` key and let a malformed block under another key fail
   inside training; here a train or valid object that is not an object, lacks `seq`, `coor`, `motif` or `protein_id`, or holds them as anything but lists
-  of strings of equal length, is refused at the start naming its key.
+  of strings of equal length, or whose taxonomy key is not in upstream's table, is refused at the start naming its key. `ncbiId` at design time is
+  checked against the same table.
   Files that train fine in both tools are accepted in both. A run whose newest best checkpoint could not be recorded now fails instead of registering an older one.
 - **The structure check counts the residues the design reads, and a whole-number setting must be whole.** The built-in tool's submit check counted
   every model of the file and every residue with a C-alpha atom, so a 100-residue NMR ensemble of 20 models was refused as 2,000 residues and a
-  calcium ion in the chain counted as a residue; here the 1,024 limit applies to the amino-acid C-alpha residues of the chain in the first model,
-  the ones the design is made from. `numDesigns`, `epochs` and `maxUpdate` that are not whole numbers (`1.9`, `inf`) are refused with a message;
+  calcium ion in the chain counted as a residue; here the limit applies to the amino-acid C-alpha residues of the chain in the first model,
+  the ones the design is made from, and is 1,022 rather than 1,024 because fairseq adds a start and an end token to a 1,024-position task limit
+  (a 1,023 or 1,024 residue template passed the built-in check and then failed inside generation). `numDesigns`, `epochs` and `maxUpdate` that are not whole numbers (`1.9`, `inf`) are refused with a message;
   the built-in tool's `int()` stopped on any decimal text, and truncating `1.9` to 1 would have run fewer designs than asked.
 - **Timeout 24 h**, the SDK's maximum; the built-in tool had the platform's 16 h default. Resources for training are unchanged (L40S, 24Gi, 3 CPUs).
 - **`ncbiId` is optional when designing**: the built-in tool made you type the taxonomy id again and never checked it against the finetune; here a

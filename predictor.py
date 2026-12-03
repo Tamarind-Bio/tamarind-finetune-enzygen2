@@ -78,6 +78,8 @@ def generate_command(data_path: Path, checkpoint: Path, protein_task: str, resul
 
 
 class Enzygen2Predictor:
+    taxonomy: dict[str, Any] | None = None  # upstream's data/ncbi2id.json, read in load(); None skips the taxonomy check
+
     def load(self, artifact_dir: str | os.PathLike[str]) -> None:
         path = Path(artifact_dir)
         self.checkpoint = path / BEST_FILE
@@ -88,6 +90,7 @@ class Enzygen2Predictor:
         for needed in (ENZYGEN2_DIR / "fairseq_cli" / "generate.py", ENZYGEN2_DIR / "data" / "ncbi2id.json"):
             if not needed.is_file():
                 raise FileNotFoundError(f"{needed} is not in this image")
+        self.taxonomy = data_prep.load_taxonomy_table(ENZYGEN2_DIR / "data" / "ncbi2id.json")
 
     def predict(self, inputs: dict[str, Any]) -> list[dict[str, Any]]:
         structure = _setting(inputs, "pdbFile")
@@ -103,6 +106,8 @@ class Enzygen2Predictor:
                 "Missing required field 'ncbiId'. Please provide an NCBI taxonomy id "
                 "(e.g. '83332' for M. tuberculosis, '562' for E. coli)."
             )
+        if self.taxonomy is not None:
+            data_prep.check_taxonomy([ncbi_id], ncbi_id, self.taxonomy, "ncbiId")
         num_designs = data_prep.whole_number("numDesigns", _setting(inputs, "numDesigns", DEFAULT_NUM_DESIGNS))
         if num_designs < 1:
             raise data_prep.InputError(f"numDesigns must be at least 1, got {num_designs}")

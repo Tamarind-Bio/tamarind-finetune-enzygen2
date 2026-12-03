@@ -83,6 +83,67 @@ def test_other_keys_the_trainer_skips_are_still_accepted(tmp_path):
     assert len(data_prep.dataset_rows(loaded, "train")) == 12 and len(data_prep.dataset_rows(loaded, "valid")) == 3
 
 
+TABLE = {"562": 0, "9606": 1, "818": 2, "99287": 3}  # a stand-in for upstream's data/ncbi2id.json: the keys are what is checked
+
+
+def training_file_with_keys(tmp_path, task, extra):
+    path = write_training_json(tmp_path / "a.json", task=task)
+    data = json.loads(path.read_text())
+    empty = {k: [] for k in ("seq", "coor", "motif", "protein_id", "pdb")}
+    for key, kind in extra.items():
+        data[key] = {"train": empty, "valid": empty} if kind == "empty" else json.loads(json.dumps(data[task]))
+    path.write_text(json.dumps(data))
+    return path
+
+
+@pytest.mark.parametrize(
+    "task, extra, table, message",
+    [
+        (TAXON, {}, TABLE, None),
+        ("myoglobin", {}, TABLE, "training file key 'myoglobin' is not in EnzyGen2's taxonomy table"),
+        (TAXON, {"7777": "rows"}, TABLE, "training file key '7777' is not in EnzyGen2's taxonomy table"),
+        # upstream looks a key up only for a protein row, so a key with no rows is never looked up
+        (TAXON, {"7777": "empty"}, TABLE, None),
+        # for these four tasks upstream reads EVERY key missing from the table as a fixed id (818 for 61444), so none is refused ...
+        ("61444", {}, TABLE, None),
+        ("61444", {"7777": "rows"}, TABLE, None),
+        ("Thiopurine_S_methyltransferas", {}, TABLE, None),
+        # ... unless that id is missing too, and the choice is made by the TASK, not by the key
+        ("61444", {}, {"562": 0}, "training file key '61444' is not in EnzyGen2's taxonomy table"),
+        (TAXON, {"61444": "rows"}, TABLE, "training file key '61444' is not in EnzyGen2's taxonomy table"),
+    ],
+)
+def test_training_taxonomy_keys_are_checked_against_the_upstream_table(tmp_path, task, extra, table, message):
+    path = training_file_with_keys(tmp_path, task, extra)
+    if message is None:
+        assert data_prep.load_training_data(path, task, table)
+    else:
+        with pytest.raises(data_prep.InputError, match=message):
+            data_prep.load_training_data(path, task, table)
+    assert data_prep.load_training_data(path, task)  # with no table (not in the image) nothing is checked
+
+
+def test_the_taxonomy_table_is_read_or_skipped(tmp_path):
+    (tmp_path / "t.json").write_text(json.dumps(TABLE))
+    (tmp_path / "list.json").write_text("[1]")
+    (tmp_path / "bad.json").write_text("{")
+    assert data_prep.load_taxonomy_table(tmp_path / "t.json") == TABLE
+    assert [data_prep.load_taxonomy_table(tmp_path / n) for n in ("list.json", "bad.json", "absent.json")] == [None] * 3
+
+
+def test_main_checks_the_training_file_against_the_taxonomy_table_in_the_upstream_directory(tmp_path, monkeypatch):
+    (tmp_path / "data").mkdir()
+    (tmp_path / "data" / "ncbi2id.json").write_text(json.dumps(TABLE))
+    hp_file = tmp_path / "hp.json"
+    hp_file.write_text("{}")
+    monkeypatch.setenv("TAMARIND_HYPERPARAMETERS", str(hp_file))
+    monkeypatch.setenv("dataFile", str(write_training_json(tmp_path / "t.json", task="myoglobin")))
+    monkeypatch.setenv("proteinTask", "myoglobin")
+    monkeypatch.setattr(train, "ENZYGEN2_DIR", tmp_path)
+    with pytest.raises(data_prep.InputError, match="training file key 'myoglobin' is not in EnzyGen2's taxonomy table"):
+        train.main()
+
+
 def test_the_pdb_list_is_not_checked_because_upstream_never_reads_it(tmp_path):
     path = write_training_json(tmp_path / "a.json")
     data = json.loads(path.read_text())
@@ -128,8 +189,8 @@ def test_structure_checks(tmp_path):
     assert data_prep.check_structure(ok, "A") == 24
     with pytest.raises(data_prep.InputError, match="chain B"):
         data_prep.check_structure(ok, "B")
-    long = write_structure(tmp_path / "long.pdb", length=1025)
-    with pytest.raises(data_prep.InputError, match="exceeds the maximum of 1024"):
+    long = write_structure(tmp_path / "long.pdb", length=1023)
+    with pytest.raises(data_prep.InputError, match="exceeds the maximum of 1022"):
         data_prep.check_structure(long, "A")
 
 
@@ -138,14 +199,16 @@ def test_structure_checks(tmp_path):
     [
         # an NMR ensemble of 3 models of 400 residues is a 400-residue template (the design reads the first model), not 1,200
         ({"length": 400, "models": 3}, "A", 400),
-        ({"length": 1024, "models": 2}, "A", 1024),
+        ({"length": 1022, "models": 2}, "A", 1022),
         # a calcium ion in the chain is a HETATM residue with an atom named CA, but not an amino acid the design reads
-        ({"length": 1024, "calcium": "A"}, "A", 1024),
+        ({"length": 1022, "calcium": "A"}, "A", 1022),
         ({"length": 24, "calcium": "A"}, "A", 24),
         # a chain with only an ion has no residue the design can read
         ({"length": 24, "calcium": "B"}, "B", "No amino acid residues with C-alpha atoms found in chain B"),
-        # the cut-off still applies to the first model
-        ({"length": 1025, "models": 2}, "A", "exceeds the maximum of 1024"),
+        # the cut-off still applies to the first model, and it is 1,022: fairseq adds a start and an end token to the 1,024 positions
+        # (measured against the pinned upstream: 1,022 designs, 1,023 and 1,024 crash generate.py)
+        ({"length": 1023, "models": 2}, "A", "exceeds the maximum of 1022"),
+        ({"length": 1024}, "A", "(?s)exceeds the maximum of 1022.*start and an end token"),
     ],
 )
 def test_structure_check_counts_the_residues_the_design_reads(tmp_path, kwargs, chain, expected):
@@ -408,6 +471,28 @@ def test_a_blank_taxonomy_id_falls_back_to_the_models_sidecar(tmp_path, monkeypa
     instance.sidecar = {}
     with pytest.raises(data_prep.InputError, match="Missing required field 'ncbiId'"):
         instance.predict({"pdbFile": str(structure), "motif": "3,4"})
+
+
+def test_the_design_taxonomy_id_is_checked_against_the_upstream_table(tmp_path, monkeypatch):
+    instance = predictor.Enzygen2Predictor()
+    instance.sidecar = {}
+    instance.checkpoint = tmp_path / "c.pt"
+    instance.taxonomy = TABLE
+    structure = write_structure(tmp_path / "a.pdb")
+    stopped = {}
+
+    def fake_generate(data_path, checkpoint, protein_task, *rest):
+        stopped["task"] = protein_task
+        raise RuntimeError("stop here")
+
+    monkeypatch.setattr(predictor, "generate_command", fake_generate)
+    with pytest.raises(data_prep.InputError, match="ncbiId '83332' is not in EnzyGen2's taxonomy table"):
+        instance.predict({"pdbFile": str(structure), "motif": "3,4", "ncbiId": "83332"})
+    assert not stopped
+    for ncbi_id in ("562", "61444"):  # in the table; and a fallback task whose stand-in id (818) is in it
+        with pytest.raises(RuntimeError, match="stop here"):
+            instance.predict({"pdbFile": str(structure), "motif": "3,4", "ncbiId": ncbi_id})
+        assert stopped["task"] == ncbi_id
 
 
 @pytest.mark.parametrize(
