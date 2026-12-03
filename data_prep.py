@@ -85,19 +85,39 @@ def load_training_data(
             )
         check_aligned(key, split, block)
     # fairseq stops on an empty subset with "The dataset is empty" once the data have loaded (measured on the pinned upstream for an empty
-    # train and for an empty valid set), and without a validation loss there is no checkpoint_best.pt to register. Counted over every key,
-    # as the trainer concatenates them.
+    # train, an empty valid set, and a set whose every protein is over the position limit: it skips those with a warning), and without
+    # a validation loss there is no checkpoint_best.pt to register. Counted over every key, as the trainer concatenates them.
+    counts = protein_counts(data)
     for split in SPLITS:
-        if not any(block["protein_id"] for _key, name, block in consumed_splits(data) if name == split):
+        total, too_long = counts[split]
+        if total == 0:
             raise InputError(
                 f"The training file has no proteins in any '{split}' split. Training needs at least one protein in the 'train' split "
                 "and one in the 'valid' split (the validation loss picks the checkpoint)."
+            )
+        if too_long == total:
+            raise InputError(
+                f"Every protein in the '{split}' split of the training file has more than {MAX_RESIDUES} residues. fairseq skips a protein "
+                "whose length plus its start and end tokens passes 1,024 positions, so that subset would be empty."
             )
     if taxonomy is not None:
         check_taxonomy(
             (key for key, _split, block in consumed_splits(data) if block["protein_id"]), protein_task, taxonomy, "The training file key"
         )
     return data
+
+
+def protein_counts(data: dict[str, Any]) -> dict[str, tuple[int, int]]:
+    """`{split: (proteins, proteins over MAX_RESIDUES)}` over every key. Needs lists of strings, as `check_aligned` has checked.
+
+    fairseq drops a protein over the position limit from training AND from validation with only a log warning ("1 samples have invalid
+    sizes and will be skipped, max_positions=(1024, 1024)", measured: 1,023 residues is dropped, 1,022 is kept), the built-in's command does
+    the same, so a few long proteins are not refused here; train.py says how many are skipped."""
+    counts = {split: (0, 0) for split in SPLITS}
+    for _key, split, block in consumed_splits(data):
+        total, too_long = counts[split]
+        counts[split] = (total + len(block["seq"]), too_long + sum(1 for seq in block["seq"] if len(seq.strip()) > MAX_RESIDUES))
+    return counts
 
 
 def load_taxonomy_table(path: str | os.PathLike[str]) -> dict[str, Any] | None:
@@ -152,10 +172,13 @@ def check_aligned(key: str, split: str, block: dict[str, Any]) -> None:
         raise InputError(
             f"{where} must have the same number of entries in seq, coor, motif and protein_id (one per protein), got {counts}."
         )
-    for index, (seq, coor, protein_id) in enumerate(zip(block["seq"], block["coor"], block["protein_id"])):
+    for index, (seq, coor, motif, protein_id) in enumerate(zip(block["seq"], block["coor"], block["motif"], block["protein_id"])):
         problem = bad_coordinates(seq, coor)
         if problem:
             raise InputError(f"{where}: the coordinates of protein {protein_id!r} (entry {index}) {problem}.")
+        problem = bad_motif(seq, motif)
+        if problem:
+            raise InputError(f"{where}: the motif of protein {protein_id!r} (entry {index}) {problem}.")
 
 
 def bad_coordinates(seq: str, coor: str) -> str | None:
@@ -229,6 +252,27 @@ def whole_number(name: str, value: Any) -> int:
     if not math.isfinite(number) or number != int(number):
         raise refusal
     return int(number)
+
+
+def bad_motif(seq: str, motif: str) -> str | None:
+    """Why a `motif` string cannot go with its `seq`, or None. At least one position, each a whole number from 0 to len(seq) - 1.
+
+    ProteinMotifDataset strips the string, splits it on commas and does `int(index) + 1` for each one, then sets `mask[index]` on a vector of
+    len(seq) + 2 (indexed_dataset.py:326-345). Measured on the pinned upstream: text or an empty token ("3,5,") is a ValueError, a position
+    past the end an IndexError, a negative position wraps round to the other end of the sequence (a different residue, silently), a position
+    equal to len(seq) lands on the end token, and an empty motif (nothing to centre the coordinates on) gives a nan coordinate loss."""
+    residues = len(seq.strip())
+    text = motif.strip()
+    if not text:
+        return "is empty (it needs at least one position to centre the coordinates on)"
+    for token in text.split(","):
+        try:
+            position = int(token)
+        except ValueError:
+            return f"has {token!r}, which is not a whole number"
+        if not 0 <= position < residues:
+            return f"has position {position}, outside the {residues} residues of its sequence (positions count from 0)"
+    return None
 
 
 def non_negative_number(name: str, value: Any) -> float:

@@ -41,7 +41,11 @@ what the trainer reads), and the run is refused up front, naming the key, if one
 `motif` and `protein_id` must be lists of strings with the same number of entries (one per protein): upstream pairs them by position, so a
 shorter list stops training and an extra entry shifts the proteins after it onto the wrong ids and labels. (`pdb` is never read, so it is not checked.)
 Each `coor` string must hold three finite numbers per residue of its own `seq` (so `3 x len(seq)` comma-separated values; `nan` and `inf` are refused), and
-at least one protein must be in a `train` split and one in a `valid` split, counted over all keys.
+at least one protein must be in a `train` split and one in a `valid` split, counted over all keys. Each `motif` string is comma-separated whole
+numbers, at least one, each from 0 to `len(seq) - 1` (text, an empty entry, a trailing comma, a position past the end or a negative one would stop
+fairseq or silently mark another residue; an empty motif gives a nan coordinate loss). A protein of more than 1,022 residues is skipped by fairseq, in
+training and in validation, with only a log warning (as in the built-in tool): `train.py` prints how many, and a run whose `train` or `valid` split has
+nothing else is refused, because fairseq stops on an empty subset.
 
 ## Settings
 
@@ -112,10 +116,11 @@ Only what the platform forces or tracking needs:
   the move is done before it can overwrite the file. The registered model is that same `checkpoint_best.pt` the built-in tool uploaded, plus a sidecar.
 - **Every taxonomy key is checked up front.** The built-in tool checked only the `proteinTask` key and let a malformed block under another key fail
   inside training; here a train or valid object that is not an object, lacks `seq`, `coor`, `motif` or `protein_id`, or holds them as anything but lists
-  of strings of equal length, whose `coor` strings do not match their sequences, with no training or no validation protein at all, or whose taxonomy key is not in upstream's table,
-  is refused at the start naming its key. `ncbiId` at design time is
+  of strings of equal length, whose `coor` or `motif` strings do not match their sequences, with no usable training or validation protein, or whose taxonomy key is not in
+  upstream's table, is refused at the start naming its key. `ncbiId` at design time is
   checked against the same table.
-  Files that train fine in both tools are accepted in both. A run whose newest best checkpoint could not be recorded now fails instead of registering an older one.
+  Files that train fine in both tools are accepted in both. A run whose newest best checkpoint could not be recorded now fails instead of registering an older one. A best-checkpoint event whose
+  validation loss is not a finite number (fairseq writes one for `inf` on its first epoch) is not recorded, so a checkpoint with no usable objective is never registered; if no finite one ever follows, the run fails.
 - **The structure check counts the residues the design reads, and a whole-number setting must be whole.** The built-in tool's submit check counted
   every model of the file and every residue with a C-alpha atom, so a 100-residue NMR ensemble of 20 models was refused as 2,000 residues and a
   calcium ion in the chain counted as a residue; here the limit applies to the amino-acid C-alpha residues of the chain in the first model,

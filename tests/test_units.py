@@ -74,6 +74,17 @@ def test_dataset_rows_cover_every_key_in_the_file(tmp_path):
          "contain 'nan', which is not a finite number"),
         (lambda d: d[TAXON]["train"]["coor"].__setitem__(1, "inf," + d[TAXON]["train"]["coor"][1].split(",", 1)[1]), TAXON,
          "contain 'inf', which is not a finite number"),
+        # a motif is whole numbers from 0 to len(seq) - 1, at least one (24 residues here); upstream's int() stops on text and on "3,5,",
+        # an index past the end is an IndexError, a negative one wraps round to another residue, an empty motif gives a nan coordinate loss
+        (lambda d: d[TAXON]["train"]["motif"].__setitem__(0, "3,x"), TAXON,
+         "the motif of protein 'tr_0' \\(entry 0\\) has 'x', which is not a whole number"),
+        (lambda d: d[TAXON]["train"]["motif"].__setitem__(0, "3,5,"), TAXON, "motif of protein 'tr_0' \\(entry 0\\) has '', which is not"),
+        (lambda d: d[TAXON]["train"]["motif"].__setitem__(1, ""), TAXON, "motif of protein 'tr_1' \\(entry 1\\) is empty"),
+        (lambda d: d[TAXON]["train"]["motif"].__setitem__(1, "  "), TAXON, "motif of protein 'tr_1' \\(entry 1\\) is empty"),
+        (lambda d: d[TAXON]["train"]["motif"].__setitem__(0, "3,24"), TAXON, "has position 24, outside the 24 residues of its sequence"),
+        (lambda d: d[TAXON]["train"]["motif"].__setitem__(0, "3,-5"), TAXON, "has position -5, outside the 24 residues"),
+        (lambda d: d[TAXON]["valid"]["motif"].__setitem__(1, "99"), TAXON,
+         "'valid' split of taxonomy entry '562': the motif of protein 'va_1' \\(entry 1\\) has position 99"),
         # an empty subset stops fairseq ("The dataset is empty"), and with no validation loss there is no checkpoint to register
         (lambda d: d[TAXON].__setitem__("train", {k: [] for k in ("seq", "coor", "motif", "protein_id", "pdb")}), TAXON,
          "no proteins in any 'train' split"),
@@ -172,6 +183,64 @@ def test_an_empty_split_is_fine_when_another_key_has_proteins(tmp_path):
     path.write_text(json.dumps(data))
     loaded = data_prep.load_training_data(path, TAXON)
     assert len(data_prep.dataset_rows(loaded, "train")) == 6 and len(data_prep.dataset_rows(loaded, "valid")) == 3
+
+
+def long_protein(length):
+    return {"seq": "A" * length, "coor": ",".join(["0.5"] * (3 * length)), "motif": "1,2"}
+
+
+def with_long_proteins(tmp_path, train=0, valid=0, length=1023):
+    """The standard file with its first `train` / `valid` proteins replaced by ones of `length` residues."""
+    path = write_training_json(tmp_path / "a.json")
+    data = json.loads(path.read_text())
+    for split, count in (("train", train), ("valid", valid)):
+        for i in range(count):
+            for field, value in long_protein(length).items():
+                data[TAXON][split][field][i] = value
+    path.write_text(json.dumps(data))
+    return path
+
+
+@pytest.mark.parametrize("length, long_ones", [(1022, 0), (1023, 1), (1024, 1)])
+def test_a_protein_over_the_position_limit_is_counted_and_not_refused(tmp_path, length, long_ones):
+    """fairseq skips it from training and from validation with only a log warning, as in the built-in tool (measured: 1,022 stays, 1,023
+    goes), so the run goes ahead and train.py says how many were skipped."""
+    path = with_long_proteins(tmp_path, train=1, valid=1, length=length)
+    data = data_prep.load_training_data(path, TAXON)
+    assert data_prep.protein_counts(data) == {"train": (6, long_ones), "valid": (3, long_ones)}
+
+
+@pytest.mark.parametrize("split, kwargs", [("train", {"train": 6}), ("valid", {"valid": 3})])
+def test_a_split_whose_every_protein_is_over_the_limit_is_refused(tmp_path, split, kwargs):
+    """fairseq: 'The dataset is empty' once the data have loaded (measured for either subset)."""
+    path = with_long_proteins(tmp_path, **kwargs)
+    with pytest.raises(data_prep.InputError, match=f"Every protein in the '{split}' split of the training file has more than 1022 residues"):
+        data_prep.load_training_data(path, TAXON)
+
+
+def test_main_says_how_many_proteins_fairseq_will_skip(tmp_path, monkeypatch, capsys):
+    (tmp_path / "data").mkdir()
+    (tmp_path / "data" / "ncbi2id.json").write_text(json.dumps(TABLE))
+    hp_file = tmp_path / "hp.json"
+    hp_file.write_text("{}")
+    monkeypatch.setenv("TAMARIND_HYPERPARAMETERS", str(hp_file))
+    monkeypatch.setenv("dataFile", str(with_long_proteins(tmp_path, train=2, valid=1)))
+    monkeypatch.setenv("proteinTask", TAXON)
+    monkeypatch.setattr(train, "ENZYGEN2_DIR", tmp_path)
+    with pytest.raises(FileNotFoundError, match="pretrained EnzyGen2 checkpoint"):  # the first thing main needs after the data checks
+        train.main()
+    err = capsys.readouterr().err
+    assert "NOTE: 2 of 6 proteins in the 'train' split have more than 1022 residues" in err
+    assert "NOTE: 1 of 3 proteins in the 'valid' split have more than 1022 residues" in err
+
+
+def test_motif_positions_at_both_ends_of_the_sequence_are_accepted(tmp_path):
+    path = write_training_json(tmp_path / "a.json")
+    data = json.loads(path.read_text())
+    data[TAXON]["train"]["motif"][0] = "0,23"
+    data[TAXON]["train"]["motif"][1] = " 2 , 5 "
+    path.write_text(json.dumps(data))
+    assert data_prep.load_training_data(path, TAXON)
 
 
 def test_whitespace_around_a_sequence_or_coordinates_is_what_upstream_strips(tmp_path):
@@ -467,6 +536,32 @@ def test_a_best_checkpoint_that_cannot_be_recorded_fails_the_run_even_after_a_go
     assert Path(str(events) + ".ack").read_text() == "2"  # the trainer was released all the same
     with pytest.raises(RuntimeError, match="new best checkpoint could not be recorded"):
         reporter.finish()
+
+
+@pytest.mark.parametrize("bad", [float("inf"), float("-inf"), float("nan"), None, "inf"])
+def test_a_best_event_without_a_finite_validation_loss_is_not_recorded_and_a_later_real_one_is(run_dir, tmp_path, bad):
+    """fairseq writes checkpoint_best.pt for an inf loss on epoch 1 (inf <= inf). tm_track drops the non-finite objective, so recording it
+    would register a checkpoint that cannot be ranked and make `saved` true for a run with no usable model."""
+    events = tmp_path / "e.jsonl"
+    save_dir = tmp_path / "save"
+    save_dir.mkdir()
+    (save_dir / "checkpoint_best.pt").write_bytes(b"epoch1")
+    reporter = train.Reporter(events_file=events, sidecar={})
+    reporter.handle({"kind": "print", "tag": "valid", "step": 100, "stats": {"loss": bad} if isinstance(bad, float) else {}})
+    reporter.handle({"kind": "best", "seq": 1, "epoch": 1, "updates": 100, "val_loss": bad, "path": str(save_dir / "checkpoint_best.pt")})
+    assert Path(str(events) + ".ack").read_text() == "1"  # the trainer is released
+    assert (save_dir / "checkpoint_best.pt").read_bytes() == b"epoch1"  # not moved
+    assert not (run_dir / "checkpoints.jsonl").exists() and not reporter.saved
+    with pytest.raises(RuntimeError, match=r"no model to register \(1 best-checkpoint event\(s\) had no finite val/loss\)"):
+        reporter.finish()
+    # a later epoch with a real loss is recorded and the run passes
+    (save_dir / "checkpoint_best.pt").write_bytes(b"epoch2")
+    reporter.handle({"kind": "print", "tag": "valid", "step": 200, "stats": {"loss": 0.7}})
+    reporter.handle({"kind": "best", "seq": 2, "epoch": 2, "updates": 200, "val_loss": 0.7, "path": str(save_dir / "checkpoint_best.pt")})
+    reporter.finish()
+    ckpts = [json.loads(line) for line in (run_dir / "checkpoints.jsonl").read_text().splitlines()]
+    assert [(c["step"], c["metrics"]["val/loss"]) for c in ckpts] == [(200, 0.7)]
+    assert reporter.failed is None
 
 
 def test_finish_refuses_a_run_that_never_wrote_a_checkpoint(run_dir):

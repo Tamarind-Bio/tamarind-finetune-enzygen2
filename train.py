@@ -13,6 +13,7 @@ the `lead` tag) next to decorators, so the whole `finetune` block is hand-writte
 from __future__ import annotations
 
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -201,6 +202,7 @@ class Reporter:
         self.best = tm_track.Best(OBJECTIVE_METRIC, mode="min")
         self.epoch = 0
         self.saved = False
+        self.skipped = 0  # best-checkpoint events whose validation loss was not a finite number: not recorded
         self.failed: BaseException | None = None  # the first best checkpoint that could not be recorded; finish() fails the run on it
         self.logged_inner = 0
         self.last_valid: dict[str, float] = {}
@@ -247,6 +249,15 @@ class Reporter:
         metrics = dict(self.last_valid)
         if OBJECTIVE_METRIC not in metrics and event.get("val_loss") is not None:
             metrics[OBJECTIVE_METRIC] = event["val_loss"]
+        objective = metrics.get(OBJECTIVE_METRIC)
+        if isinstance(objective, bool) or not isinstance(objective, (int, float)) or not math.isfinite(objective):
+            # fairseq saves checkpoint_best.pt for an inf loss on the first epoch (inf <= inf), and tm_track drops a non-finite objective:
+            # recording it would register a checkpoint with no objective, and `saved` would let a run with no usable model pass. The
+            # file stays where fairseq wrote it, and the next real best overwrites it; finish() fails the run if none ever comes.
+            self.skipped += 1
+            print(f"[enzygen2] best checkpoint at update {step} not recorded: {OBJECTIVE_METRIC} is {objective!r}, not a finite number",
+                  file=sys.stderr, flush=True)
+            return
         source = Path(event["path"])
 
         def save_fn(path: Path) -> None:
@@ -267,7 +278,8 @@ class Reporter:
                 f"a new best checkpoint could not be recorded ({self.failed!r}); the registered model would not be the best one found"
             ) from self.failed
         if not self.saved:
-            raise RuntimeError("training finished without writing a best checkpoint; no model to register")
+            detail = f" ({self.skipped} best-checkpoint event(s) had no finite {OBJECTIVE_METRIC})" if self.skipped else ""
+            raise RuntimeError("training finished without writing a best checkpoint; no model to register" + detail)
         tm_track.log_final({OBJECTIVE_METRIC: self.best.value}, self.best.step)
 
 
@@ -287,6 +299,13 @@ def main() -> None:
     data = data_prep.load_training_data(data_file, protein_task, taxonomy)
     tm_track.log_dataset_safe(data_prep.dataset_rows(data, "train"), "train", name="train")
     tm_track.log_dataset_safe(data_prep.dataset_rows(data, "valid"), "validation", name="valid")
+    for split, (total, too_long) in data_prep.protein_counts(data).items():
+        if too_long:
+            print(
+                f"[enzygen2] NOTE: {too_long} of {total} proteins in the '{split}' split have more than {data_prep.MAX_RESIDUES} residues; "
+                "fairseq skips them (its limit is 1,024 positions including the start and end tokens), as in the built-in tool.",
+                file=sys.stderr, flush=True,
+            )  # fmt: skip
     del data
 
     if not FROM_SCRATCH and not PRETRAINED_CHECKPOINT.is_file():
