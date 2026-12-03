@@ -1,0 +1,245 @@
+{
+  "displayName": "EnzyGen2 Finetuning",
+  "description": "Finetune EnzyGen2, a generative model that co-designs enzyme sequence and backbone structure, on your own enzyme family. Upload a JSON of training and validation proteins keyed by NCBI taxonomy id; the best epoch by validation loss becomes a model that designs new sequences and backbones around an active-site motif of a template structure.",
+  "functions": [
+    "Finetune the pretrained EnzyGen2 model on a family-specific set of enzymes (sequence, C-alpha coordinates, motif positions)",
+    "Watch the training and validation loss live and compare runs in Experiments",
+    "Design new enzymes from the trained model: sequence and backbone structure, conditioned on motif residues and a taxonomy id"
+  ],
+  "gpuType": "L40S",
+  "memory": "24Gi",
+  "cpu": 3,
+  "homeDiskGi": 50,
+  "estTime": "2:0:0",
+  "paperUrl": "https://doi.org/10.64898/2026.03.02.709205",
+  "tags": [
+    "finetuning",
+    "enzyme-design",
+    "protein-design"
+  ],
+  "envVars": {},
+  "inputs": [
+    {
+      "name": "dataFile",
+      "type": "file",
+      "extension": [
+        "json"
+      ],
+      "required": true,
+      "displayName": "Training Data (JSON)",
+      "descr": "EnzyGen2-format JSON file keyed by NCBI taxonomy IDs, each containing train/valid splits with sequences, C-alpha coordinates, and motif indices. All keys in the file are used for training."
+    },
+    {
+      "name": "proteinTask",
+      "type": "text",
+      "required": true,
+      "displayName": "Protein Task (NCBI taxonomy id)",
+      "descr": "The key in your JSON file that identifies the enzyme family: an NCBI taxonomy id, which selects the taxonomy embedding the model uses. It is stored with the model and used as the default taxonomy id when you design with it."
+    }
+  ],
+  "producedOutputs": [],
+  "finetune": {
+    "entrypoint": "train.py:main",
+    "timeoutHours": 24,
+    "hyperparameters": {
+      "epochs": {
+        "type": "int",
+        "default": 50,
+        "min": 1,
+        "max": 200,
+        "displayName": "Epochs",
+        "description": "Maximum number of training epochs"
+      },
+      "learningRate": {
+        "type": "float",
+        "default": 5e-05,
+        "min": 0,
+        "displayName": "Learning rate",
+        "description": "Peak learning rate (inverse-square-root schedule after 4,000 warmup updates)"
+      },
+      "maxUpdate": {
+        "type": "int",
+        "default": 300000,
+        "min": 1,
+        "displayName": "Max updates",
+        "description": "Stop after this many optimizer updates"
+      },
+      "dropout": {
+        "type": "float",
+        "default": 0.3,
+        "displayName": "Dropout",
+        "description": "Passed to fairseq as --dropout, which the pinned EnzyGen2 model never applies: it has no effect on training (kept because the built-in tool has the field)"
+      }
+    },
+    "objective": {
+      "metric": "val/loss",
+      "mode": "min"
+    },
+    "artifact": "model",
+    "plots": [
+      {
+        "type": "curve",
+        "metric": "val/loss"
+      },
+      {
+        "type": "curve",
+        "metric": "train/loss"
+      },
+      {
+        "type": "curve",
+        "metric": "val/sequence_loss"
+      },
+      {
+        "type": "curve",
+        "metric": "val/coordinate_loss"
+      },
+      {
+        "type": "distribution",
+        "metric": "val/loss"
+      },
+      {
+        "type": "scatter",
+        "metric": "val/loss",
+        "x": "learningRate"
+      },
+      {
+        "type": "scatter",
+        "metric": "val/loss",
+        "x": "dropout"
+      }
+    ],
+    "predictor": {
+      "class": "predictor.py:Enzygen2Predictor",
+      "gpuType": "L4",
+      "memory": "24Gi",
+      "taskType": "generate",
+      "inputs": [
+        {
+          "name": "pdbFile",
+          "type": "pdb",
+          "extension": [
+            "pdb"
+          ],
+          "required": true,
+          "displayName": "Template Structure",
+          "descr": "PDB structure of the template protein. Its backbone is the starting point; the motif residues are kept."
+        },
+        {
+          "name": "chain",
+          "type": "text",
+          "default": "A",
+          "required": false,
+          "displayName": "Chain",
+          "descr": "Chain of the template to design from. At most 1,022 residues (EnzyGen2 reads 1,024 positions including a start and an end token)."
+        },
+        {
+          "name": "motif",
+          "type": "text",
+          "required": true,
+          "displayName": "Motif residues",
+          "descr": "Functionally important residue positions to keep, as PDB residue numbers on that chain, comma-separated (for example 6,8,14,15,16,17,18,23)."
+        },
+        {
+          "name": "ncbiId",
+          "type": "text",
+          "required": false,
+          "displayName": "NCBI taxonomy id",
+          "descr": "NCBI taxonomy id to condition the design on (for example 562 for E. coli). Leave blank to use the one the model was finetuned with."
+        },
+        {
+          "name": "numDesigns",
+          "type": "number",
+          "default": 1,
+          "lowerBound": 1,
+          "required": false,
+          "displayName": "Number of designs",
+          "descr": "How many designs to generate. Designs are decoded one after another."
+        },
+        {
+          "name": "decodingStrategy",
+          "type": "dropdown",
+          "options": [
+            "greedy",
+            "top-k",
+            "top-p"
+          ],
+          "default": "top-p",
+          "required": false,
+          "displayName": "Decoding strategy",
+          "descr": "How residues are sampled."
+        },
+        {
+          "name": "toppProbability",
+          "type": "number",
+          "default": 0.4,
+          "lowerBound": 0.01,
+          "upperBound": 1.0,
+          "required": false,
+          "displayName": "Top-p probability",
+          "descr": "Nucleus sampling threshold; used only for top-p decoding."
+        }
+      ],
+      "producedOutputs": [
+        {
+          "type": "csv",
+          "name": "predictions",
+          "path": "predictions.csv",
+          "primary": true,
+          "columns": [
+            {
+              "name": "design_id",
+              "type": "pdb",
+              "structurePath": "{design_id}_A.pdb",
+              "displayName": "Design ID",
+              "description": "Co-designed backbone structure for this enzyme design."
+            },
+            {
+              "name": "sequence",
+              "type": "sequence",
+              "tags": [
+                "lead"
+              ],
+              "displayName": "Designed Sequence",
+              "description": "The designed enzyme amino-acid sequence generated by EnzyGen2."
+            },
+            {
+              "name": "source_sequence",
+              "type": "string",
+              "displayName": "Source Sequence",
+              "description": "The input reference/template sequence that was redesigned."
+            },
+            {
+              "name": "log_likelihood",
+              "type": "number",
+              "displayName": "Design Confidence",
+              "scoringPropertyName": "Design Confidence",
+              "lowIsGood": false,
+              "validRange": [
+                0.0,
+                1.0
+              ],
+              "filterable": true,
+              "description": "Mean per-position probability over the designed residues (despite the name, not a log-likelihood). Higher indicates a more confident design."
+            },
+            {
+              "name": "sequence_length",
+              "type": "number",
+              "displayName": "Sequence Length",
+              "validRange": [
+                0.0,
+                ""
+              ],
+              "description": "Number of residues in the designed sequence."
+            }
+          ]
+        },
+        {
+          "type": "pdb",
+          "name": "designs",
+          "path": "*.pdb",
+          "descr": "One co-designed backbone structure per design: <design_id>_A.pdb."
+        }
+      ]
+    }
+  }
+}

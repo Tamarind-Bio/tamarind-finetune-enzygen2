@@ -1,0 +1,3 @@
+line-length = 120
+# Vendored from tamarind-utils as published (see its header); not linted here.
+extend-exclude = ["enzygen2_utils.py"]
