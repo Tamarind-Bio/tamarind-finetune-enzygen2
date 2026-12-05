@@ -46,7 +46,7 @@ SHELL ["/bin/bash", "-c"]
 
 # The SDK (pinned commit of the public repo) and biopython (structure parsing) in the base Python.
 RUN pip install --no-cache-dir \
-    https://github.com/Tamarind-Bio/tamarind-cli/archive/23aa8b33d5e0af24c53518a4eb9739329696eecf.tar.gz \
+    https://github.com/Tamarind-Bio/tamarind-cli/archive/c8aca7ebf7a488032334caa7f3eb719caeb75183.tar.gz \
     biopython
 
 # ESM-2 650M: upstream loads it through torch.hub, whose cache is $TORCH_HOME/hub/checkpoints. Size (and the small file's md5) are

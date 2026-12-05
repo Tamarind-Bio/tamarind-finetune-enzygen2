@@ -330,6 +330,9 @@ def main() -> None:
 
     if not FROM_SCRATCH and not PRETRAINED_CHECKPOINT.is_file():
         raise FileNotFoundError(f"the pretrained EnzyGen2 checkpoint is not in this image: {PRETRAINED_CHECKPOINT}")
+    if not FROM_SCRATCH:
+        # The weights --finetune-from-model starts from; the 650M ESM-2 encoder is architecture, not the base model.
+        tm.base_model("LeiLiLab/EnzyGen2")
 
     run_dir = tm.run_dir()
     save_dir = run_dir / ".fairseq-save"  # fairseq writes checkpoint_best.pt here; each best one is moved out as it is recorded
