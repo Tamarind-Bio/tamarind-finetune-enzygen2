@@ -27,14 +27,16 @@
       ],
       "required": true,
       "displayName": "Training Data (JSON)",
-      "descr": "EnzyGen2-format JSON file keyed by NCBI taxonomy IDs, each containing train/valid splits with sequences, C-alpha coordinates, and motif indices. All keys in the file are used for training."
+      "descr": "EnzyGen2-format JSON file keyed by NCBI taxonomy IDs, each containing train/valid splits with sequences, C-alpha coordinates, and motif indices. All keys in the file are used for training.",
+      "example": "enzygen2_example_finetune.json"
     },
     {
       "name": "proteinTask",
       "type": "text",
       "required": true,
       "displayName": "Protein Task (NCBI taxonomy id)",
-      "descr": "The key in your JSON file that identifies the enzyme family: an NCBI taxonomy id, which selects the taxonomy embedding the model uses. It is stored with the model and used as the default taxonomy id when you design with it."
+      "descr": "The key in your JSON file that identifies the enzyme family: an NCBI taxonomy id, which selects the taxonomy embedding the model uses. It is stored with the model and used as the default taxonomy id when you design with it.",
+      "example": "77133"
     }
   ],
   "producedOutputs": [],
